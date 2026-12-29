@@ -43,7 +43,9 @@ export function createLogin(call: Call, draw: () => void, note: (text: string) =
       else if (next.phase === 'done' || next.phase === 'failed' || next.phase === 'idle') {
         close()
         if (next.phase === 'done') {
-          signedIn = true
+          // BLUE itself works with Claude: a sign-in to Codex does not help it.
+          if (next.brand !== 'codex') signedIn = true
+          unsupported = false
           note('Sikeresen bejelentkeztél.')
         }
         if (next.phase === 'failed') fault(oneLine(next.message || 'Nem sikerült bejelentkezni.'))
