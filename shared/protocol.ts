@@ -84,6 +84,8 @@ export interface BlueCommand { /** Without the slash. */ name: string; /** One l
 /** The sign-in to an agent, carried out by the app (/signin on the socket). */
 export type AgentBrand = 'claude' | 'console' | 'codex'
 export interface AgentLoginState {
+  /** Only the start response carries the attempt id. */
+  attempt?: string
   phase: 'idle' | 'opening' | 'waiting' | 'checking' | 'done' | 'failed'
   brand?: AgentBrand
   url?: string
