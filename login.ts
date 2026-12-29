@@ -17,11 +17,16 @@ type View = { rows: string[]; at: { row: number; column: number } | null }
 export function createLogin(call: Call, draw: () => void, note: (text: string) => void, fault: (text: string) => void) {
   let state: AgentLoginState | null = null, selected = 0, code = '', generation = 0
   let timer: NodeJS.Timeout | undefined, copied = ''
+  let attempt = '', unsupported = false, signedIn = false
+  function cancel(id: string): void {
+    void call('POST', '/signin/cancel?attempt=' + encodeURIComponent(id)).catch(() => fault('Nem sikerült megszakítani a belépést.'))
+  }
   const accepts = (): boolean => state?.phase === 'waiting' && (state.brand === 'claude' || state.brand === 'console')
   function close(): void {
     generation++
     clearTimeout(timer)
     state = null
+    attempt = ''
     code = ''
     copied = ''
   }
@@ -30,21 +35,36 @@ export function createLogin(call: Call, draw: () => void, note: (text: string) =
     const mine = ++generation
     try {
       const next = JSON.parse(await call(method, path, body)) as AgentLoginState
-      if (mine !== generation) return
+      if (mine !== generation) {
+        if (next.attempt && path.startsWith('/signin?agent=')) cancel(next.attempt)
+        return
+      }
       if (path === '/signin') state = { ...next, phase: 'idle' }
       else if (next.phase === 'done' || next.phase === 'failed' || next.phase === 'idle') {
         close()
-        if (next.phase === 'done') note('Sikeresen bejelentkeztél.')
+        if (next.phase === 'done') {
+          signedIn = true
+          note('Sikeresen bejelentkeztél.')
+        }
         if (next.phase === 'failed') fault(oneLine(next.message || 'Nem sikerült bejelentkezni.'))
       } else {
+        if (path.startsWith('/signin?agent=')) attempt = next.attempt ?? ''
+        if (!attempt) {
+          unsupported = true
+          close()
+          fault('Frissítsd a Haszno appot.')
+          return draw()
+        }
         state = next
         if (!accepts()) code = ''
-        timer = setTimeout(() => { void update('GET', '/signin?quick=1') }, 700)
+        timer = setTimeout(() => { void update('GET', '/signin?quick=1&attempt=' + encodeURIComponent(attempt)) }, 700)
       }
     } catch (err) {
       if (mine !== generation) return
       close()
-      fault((err as { status?: number }).status === 404 ? 'Frissítsd a Haszno appot.' : 'A Haszno app nem válaszol.')
+      const missing = (err as { status?: number }).status === 404
+      if (missing) unsupported = true
+      fault(missing ? 'Frissítsd a Haszno appot.' : 'A Haszno app nem válaszol.')
     }
     draw()
   }
@@ -61,7 +81,7 @@ export function createLogin(call: Call, draw: () => void, note: (text: string) =
     if (!state) return false
     const name = 'name' in key ? key.name : null
     if (name === 'esc' || name === 'break') {
-      if (state.phase !== 'idle') void call('POST', '/signin/cancel').catch(() => fault('Nem sikerült megszakítani a belépést.'))
+      if (attempt) cancel(attempt)
       close()
     } else if (state.phase === 'idle') {
       if (name === 'up' || name === 'down') selected = (selected + (name === 'up' ? -1 : 1) + choices.length) % choices.length
@@ -74,7 +94,7 @@ export function createLogin(call: Call, draw: () => void, note: (text: string) =
     } else if (accepts()) {
       if (name === 'enter' && code) {
         state = { phase: 'checking', brand: state.brand }
-        void update('POST', '/signin/code', code)
+        void update('POST', '/signin/code?attempt=' + encodeURIComponent(attempt), code)
         code = ''
       } else if (name === 'back') code = code.slice(0, -1)
       else if (name === 'all' || name === 'word') code = ''
@@ -114,5 +134,8 @@ export function createLogin(call: Call, draw: () => void, note: (text: string) =
     const above = rows.slice(Math.max(0, rows.length + field.rows.length + 1 - room))
     return { rows: [...above, ...field.rows, help].slice(0, room), at: { row: above.length + Number(framed), column: field.x + mask.length } }
   }
-  return { open, press, view }
+  return { open, press, view,
+    shouldPrompt: () => !unsupported && !signedIn,
+    clearTrouble: () => { signedIn = false }
+  }
 }

@@ -322,6 +322,7 @@ async function look(anew = false): Promise<void> {
   await (looking ??= (async () => {
     try {
       screen = JSON.parse(await call('GET', '/screen')) as CodeScreen
+      if (screen.trouble !== 'signin') login.clearTrouble()
       away = false
       if (!single) { heed(screen); signal(screen) }
       await watch(screen)
@@ -363,7 +364,7 @@ function pendingTurn() {
 }
 async function ask(text: string, shown = text, turnKey?: string): Promise<void> {
   turn++
-  if (screen?.trouble === 'signin') { giveBack(shown, null); return login.open() }
+  if (screen?.trouble === 'signin' && login.shouldPrompt()) { giveBack(shown, null); return login.open() }
   if (text.length > TEXT_MAX) {
     tellFault(`Túl hosszú: ${text.length} karakter, legfeljebb ${TEXT_MAX} mehet. Tedd fájlba, és írd meg, hol van.`)
     editor.set(shown)
