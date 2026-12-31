@@ -24,7 +24,8 @@ export interface CodeScreen {
   shop: string | null
   /** me: typed by the owner in the app or on the phone. passed: came through this socket from whichever program, or its words are not for here. */
   messages: { at: string; from: 'me' | 'passed' | 'blue' | 'app'; text: string }[]
-  steps: { at: string; from: string; tool: string; state: 'working' | 'done' | 'refused' | 'failed'; input?: string; output?: string }[]
+  steps: { at: string; from: string; tool: string; state: 'working' | 'done' | 'refused' | 'failed'; input?: string; output?: string
+    /** Of a finished edit_machine: SHA-256 (hex) of the whole file as this edit left it. Missing: no file is left, or an older app. */ sha256?: string }[]
   /** id: tmux:<server>:%<panel>, or null for one of BLUE's own team. */
   agents: { id: string | null; name: string; project: string | null; state: 'working' | 'waiting' | 'idle' }[]
   /** What waits for the owner's yes, in a line each. It cannot be given here. */

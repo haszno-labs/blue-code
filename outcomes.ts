@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { EFFORTS, MODELS, type Brain, type Effort, type Model } from './shared/brain'
 import type { CodeScreen } from './shared/protocol'
+import { isEdit, stepField, stepKey } from './project'
 
 export const KINDS = ['typo', 'small', 'feature', 'refactor', 'risky'] as const
 export type Kind = (typeof KINDS)[number]
@@ -14,17 +15,19 @@ export interface Outcome { kind: Kind; model: Model; effort: Effort; ok: boolean
 const MOST = 200, DAYS = 90
 const dayOf = (now: number): number => Math.floor(now / 86_400_000)
 
-/** The same for every folder and worktree of a repository. */
-function projectOf(folder: string): string {
+/** The top of the working tree: another worktree of the same repository is another one. */
+function treeOf(folder: string): string {
   const from = realpathSync(folder)
   for (let dir = from; ; dir = dirname(dir)) {
-    const git = join(dir, '.git')
-    if (existsSync(git)) {
-      const link = statSync(git).isFile() && /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/][^\\/\n]+\s*$/.exec(readFileSync(git, 'utf8'))
-      return link ? resolve(dir, link[1]!) : dir
-    }
+    if (existsSync(join(dir, '.git'))) return dir
     if (dirname(dir) === dir) return from
   }
+}
+/** The same for every folder and worktree of a repository. */
+function projectOf(folder: string): string {
+  const dir = treeOf(folder), git = join(dir, '.git')
+  const link = existsSync(git) && statSync(git).isFile() && /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/][^\\/\n]+\s*$/.exec(readFileSync(git, 'utf8'))
+  return link ? resolve(dir, link[1]!) : dir
 }
 function fileOf(folder: string, env: NodeJS.ProcessEnv): string {
   const state = env.XDG_STATE_HOME || join(env.HOME || homedir(), '.local', 'state')
@@ -63,7 +66,9 @@ export function recordOutcome(folder: string, task: { kind: Kind; model: Model; 
 /** Follows the one task of this conversation until a fact tells how it ended. */
 export function followTask(env = process.env) {
   let task: { folder: string; run: string; kind: Kind; brain: Brain; written?: Outcome } | null = null, busy = false
-  const same = (folder: string): boolean => { try { return !!task && projectOf(folder) === projectOf(task.folder) } catch { return false } }
+  /** An undo that was asked for. moved: it has opened a conversation of its own. */
+  let undo: { before: Set<string>; moved: boolean } | null = null
+  const same = (folder: string): boolean => { try { return !!task && treeOf(folder) === treeOf(task.folder) } catch { return false } }
   const end = (ok: boolean): void => {
     if (!task) return
     task.written = recordOutcome(task.folder, { kind: task.kind, ...task.brain, ok }, env, Date.now(), task.written)
@@ -74,18 +79,30 @@ export function followTask(env = process.env) {
     started(folder: string, run: string | null | undefined, kind: Kind, brain: Brain): void {
       task = run ? { folder, run, kind, brain } : null
       busy = true
+      undo = null
     },
-    seen(s: Pick<CodeScreen, 'run' | 'state' | 'trouble'>): void {
+    seen(s: Pick<CodeScreen, 'run' | 'state' | 'trouble' | 'steps'>): void {
       busy = s.state === 'running' || s.state === 'waiting'
       if (!task) return
-      if (s.run !== task.run) task = null
+      if (undo) {
+        // The undo may open a conversation of its own, which is still about this task. Errors in it are not the task's.
+        if (s.run && s.run !== task.run && !undo.moved) { task.run = s.run; undo.moved = true }
+        if (s.run !== task.run) task = undo = null
+        // Each step may still be refused: only one that is done has undone something.
+        else if (s.steps.some((x) => x.state === 'done' && isEdit(x) && !undo!.before.has(stepKey(x)) && (x.input === undefined || /^(?:undo|restore)$/.test(stepField(x.input, 'action') ?? '')))) {
+          end(false)
+          undo = null
+        }
+      } else if (s.run !== task.run) task = null
       // Signed out or a used-up plan says nothing about the model.
       else if (!busy && s.trouble === 'other') end(false)
     },
-    /** /undo or /restore. */
-    undone(folder: string): void {
-      if (same(folder)) end(false)
-      task = null
+    /** /undo or /restore is about to be sent; steps: those already there. Returns what takes it back when it did not go out. */
+    undoing(folder: string, steps: CodeScreen['steps']): () => void {
+      const was = undo
+      if (!same(folder)) return () => {}
+      undo = { before: new Set(steps.map(stepKey)), moved: false }
+      return () => { undo = was }
     },
     /** While BLUE still works, a test says nothing about what it will have done. */
     fixed(folder: string, green: boolean): void {

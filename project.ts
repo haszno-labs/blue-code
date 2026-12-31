@@ -1,8 +1,10 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { realpathSync } from 'node:fs'
+import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
+import type { CodeScreen } from './shared/protocol'
 import { createSafeGit } from './shared/git'
 import { createGh, githubRepo } from './shared/github'
 import { hideSecrets } from './shared/hide'
@@ -28,8 +30,39 @@ export async function workTree(folder: string, task: string): Promise<string> {
   return projectFolder(created[0])
 }
 
-/** The cloud gave no result: neither green nor red. */
-export const noResult = (code: number): boolean => code === 75 || code === 78 || code === 96
+/** The cloud gave no result: neither green nor red. 126 and 127: the command itself could not be started. */
+export const noResult = (code: number): boolean => [75, 78, 96, 126, 127].includes(code)
+
+type Step = CodeScreen['steps'][number]
+export const stepKey = (x: Step): string => `${x.at}|${x.from}|${x.tool}|${x.input ?? ''}`
+export const isEdit = (x: Step): boolean => /(?:^|__)edit_machine$/.test(x.tool)
+/** One field of a step's input: JSON, or "name: value" lines. An edited text may hold such a line too, so in doubt null. */
+export function stepField(input: string, name: string): string | null {
+  if (/^\s*\{/.test(input)) {
+    try {
+      const value = (JSON.parse(input) as Record<string, unknown>)[name]
+      return typeof value === 'string' ? value : null
+    } catch { return null }
+  }
+  const lines = input.split('\n'), at = lines.flatMap((l, i) => l.startsWith(name + ': ') ? [i] : []), first = at[0]
+  if (first === undefined) return null
+  // Behind fields of one line it is the real one. Behind a text only when there is no other, and the end was not cut off.
+  const sure = lines.slice(0, first).every((l) => /^(?:action|name|file|project|folder|machine): /.test(l)) || (at.length === 1 && !/(?:…|\.\.\.)\s*$/.test(input))
+  return sure ? lines[first]!.slice(name.length + 2) : null
+}
+
+/** What approval is tied to: the content, or that there is no file. null: no ordinary file, or it cannot be read. */
+export const GONE = 'gone'
+const contentHash = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex')
+export function fileHash(path: string): string | null {
+  try {
+    const at = lstatSync(path, { throwIfNoEntry: false })
+    return !at ? GONE : at.isFile() ? contentHash(readFileSync(path)) : null
+  } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOTDIR' ? GONE : null }
+}
+/** The id git gives this content, as it is or with the line ends git may have changed. */
+const isBlob = (id: string, bytes: Buffer): boolean => [bytes, Buffer.from(bytes.toString('latin1').replace(/\r\n/g, '\n'), 'latin1')]
+  .some((b) => createHash(id.length === 64 ? 'sha256' : 'sha1').update(`blob ${b.length}\0`).update(b).digest('hex') === id)
 
 export function failureDraft(code: number, output: string, automatic = false): string {
   if (noResult(code)) throw new Error('Nincs felhős teszteredmény.')
@@ -122,8 +155,8 @@ export interface FixBranch {
   /** The files that differ from the last commit of the loop. Throws when that commit is no longer the newest. */
   changed(): Promise<string[]>
   warnings(files: string[]): Promise<string[]>
-  /** Commits exactly these files and pushes them, never by force. */
-  publish(files: string[], signal: AbortSignal): Promise<void>
+  /** Commits exactly these files and pushes them, never by force. approved: whether this content of the file (fileHash) may go. */
+  publish(files: string[], signal: AbortSignal, approved: (file: string, hash: string) => boolean): Promise<void>
 }
 /** gh: instead of asking GitHub; for tests. */
 export async function fixBranch(folder: string, gh: { repo(url: string): string | null; get: ((args: string[]) => Promise<string>) | null } = { repo: githubRepo, get: createGh({ env: process.env, gh: 'gh' }) }): Promise<FixBranch> {
@@ -144,16 +177,15 @@ export async function fixBranch(folder: string, gh: { repo(url: string): string 
   }
   const repo = await safe()
   // The names above do not tell everything. Without an answer it counts as protected.
-  let shut: boolean
-  try {
+  const shut = async (so: string): Promise<boolean> => { try {
     if (!gh.get) throw new Error()
     const name = encodeURIComponent(branch)
     const [info, own, rules] = await Promise.all([gh.get(['api', 'repos/' + repo]), gh.get(['api', 'repos/' + repo + '/branches/' + name]), gh.get(['api', 'repos/' + repo + '/rules/branches/' + name])])
     const list = JSON.parse(rules) as { type?: string }[]
-    shut = (JSON.parse(info) as { default_branch?: string }).default_branch === branch || (JSON.parse(own) as { protected?: boolean }).protected !== false ||
+    return (JSON.parse(info) as { default_branch?: string }).default_branch === branch || (JSON.parse(own) as { protected?: boolean }).protected !== false ||
       list.some((r) => r.type === 'update' || r.type === 'pull_request' || r.type === 'required_status_checks')
-  } catch { throw new Error('Nem tudtam megnézni a GitHubon, védett-e ez az ág, ezért nem indítok javító kört. Ehhez a gh program kell, bejelentkezve.') }
-  if (shut) refuse()
+  } catch { throw new Error('Nem tudtam megnézni a GitHubon, védett-e ez az ág, ezért ' + so + '. Ehhez a gh program kell, bejelentkezve.') } }
+  if (await shut('nem indítok javító kört')) refuse()
 
   const status = async (): Promise<string[]> => (await git.run(root, [...await git.off(root), 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignore-submodules=none']))
     .split('\0').filter(Boolean).map((l) => l.slice(3))
@@ -168,16 +200,19 @@ export async function fixBranch(folder: string, gh: { repo(url: string): string 
     if (await tip() !== head || await one(['symbolic-ref', '--quiet', '--short', 'HEAD']) !== branch) throw new Error('Közben más commit vagy ág került ide. Nem commitoltam.')
     return status()
   }
-  const patch = async (files: string[], staged: boolean): Promise<string> => git.run(root, [...await git.off(root), '--literal-pathspecs', '-c', 'core.quotePath=false', 'diff', ...(staged ? ['--cached'] : []), '--no-color', '--no-renames', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--unified=0', 'HEAD', '--', ...files])
+  /** tree: what would be committed, instead of the files as they are. --text: an attribute of the folder must not hide a line. */
+  const patch = async (files: string[], tree?: string): Promise<string> => git.run(root, [...await git.off(root), '--literal-pathspecs', '-c', 'core.quotePath=false', 'diff', '--text', '--no-color', '--no-renames', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--unified=0', 'HEAD', ...(tree ? [tree] : []), '--', ...files])
   return {
     repo, branch, changed,
     async warnings(files) {
-      const text = await patch(files, false)
+      const text = await patch(files)
       // A new file is not in it: only its name tells.
       return loosened(text + files.filter((f) => !text.includes('diff --git a/' + f + ' b/')).map((f) => `diff --git a/${f} b/${f}\n`).join(''))
     },
-    async publish(files, signal) {
+    async publish(files, signal, approved) {
       if (await safe() !== repo) throw new Error('Közben megváltozott az origin címe. Nem commitoltam.')
+      // The loop may have run for hours since it was asked first.
+      if (await shut('nem commitoltam')) throw new Error('Közben védett lett ez az ág: ' + branch + '. Nem commitoltam.')
       if (await remote() !== head) throw new Error('Közben más is feltöltött erre az ágra. Nem commitoltam; előbb nézd át, és hozd szinkronba.')
       const now = await changed()
       if (!files.length || now.length !== files.length || now.some((f) => !files.includes(f))) throw new Error('Közben más is változott a mappában. Nem commitoltam.')
@@ -186,10 +221,25 @@ export async function fixBranch(folder: string, gh: { repo(url: string): string 
       if (attributes.some((v, i) => i % 3 === 2 && v !== 'unspecified' && v !== 'unset')) throw new Error('A javított fájlt a git szűrővel tárolja. Ezt neked kell commitolnod.')
       signal.throwIfAborted()
       const off = await git.off(root)
+      let tree: string
       try {
         await git.run(root, [...off, '--literal-pathspecs', 'add', '-A', '--', ...files])
-        const added = (await patch(files, true)).split('\n').filter((l) => l.startsWith('+')).map((l) => l.slice(1)).join('\n')
+        // From here on it is about this tree, whatever happens to the files.
+        tree = await one(['write-tree'])
+        const added = (await patch(files, tree)).split('\n').filter((l) => l.startsWith('+')).map((l) => l.slice(1)).join('\n')
         if (hideSecrets(added) !== added) throw new Error('A javításban titoknak látszó szöveg van. Nem commitoltam.')
+        const raw = (await git.run(root, ['diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-renames', head, tree])).split('\0')
+        for (let i = 0; i + 1 < raw.length; i += 2) {
+          const [was, mode, , id] = raw[i]!.slice(1).split(' '), file = raw[i + 1]!, foreign = 'Olyan változás is van a mappában, amely nem BLUE jóváhagyott szerkesztése. Nem commitoltam.'
+          if (!files.includes(file)) throw new Error(foreign)
+          if (mode === '000000') { if (approved(file, GONE)) continue; throw new Error(foreign) }
+          if (hideSecrets(file) !== file) throw new Error('Egy fájl nevében titoknak látszó szöveg van. Nem commitoltam.')
+          // A link, a submodule or new rights are no edit of a text.
+          if (!/^100/.test(mode!) || mode !== (was === '000000' ? '100644' : was)) throw new Error(foreign)
+          const bytes = readFileSync(join(root, file))
+          if (!isBlob(id!, bytes) || !approved(file, contentHash(bytes))) throw new Error(foreign)
+          try { if (bytes.includes(0)) throw new Error(); new TextDecoder('utf-8', { fatal: true }).decode(bytes) } catch { throw new Error('Egy fájl nem olvasható szövegként, ezért nem tudom megnézni, van-e benne titok. Nem commitoltam.') }
+        }
         signal.throwIfAborted()
         await git.run(root, [...off, 'commit', '-q', '-m', 'fix: repair the failing check'], { timeout: 60000 })
       } catch (e) {
@@ -200,7 +250,7 @@ export async function fixBranch(folder: string, gh: { repo(url: string): string 
       const kept = 'A commit a gépeden megmaradt, de nincs feltöltve. '
       const before = head
       head = await tip()
-      if (await one(['rev-parse', 'HEAD^']) !== before) throw new Kept(kept + 'Közben más commit is került ide.')
+      if (await one(['rev-parse', 'HEAD^']) !== before || await one(['rev-parse', 'HEAD^{tree}']) !== tree) throw new Kept(kept + 'Közben más commit is került ide.')
       if (signal.aborted) throw new Kept(kept + 'Nézd át, és te töltsd fel.')
       try { await git.run(root, ['push', '--quiet', '--no-follow-tags', '--recurse-submodules=no', 'origin', head + ':refs/heads/' + branch], { net: true, timeout: 120000 }) }
       catch { throw new Kept(kept + 'A feltöltést a GitHub visszautasította, vagy nem érkezett válasz. Nézd meg, töltött-e fel közben más. Erőltetni nem fogom.') }

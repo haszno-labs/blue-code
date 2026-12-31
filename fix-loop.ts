@@ -1,9 +1,10 @@
 // /fix --auto: test, repair, test again, until it is green or the rounds are used up. It commits and pushes, so every doubt ends it.
+import { lstatSync } from 'node:fs'
 import { homedir } from 'node:os'
 import type { CodeScreen } from './shared/protocol'
 import { hideSecrets } from './shared/hide'
 import { visibleProjectFile } from './shared/inspect'
-import { cloudTest, fixBranch, Kept, noResult, repairRequest, testCommand, type FixBranch } from './project'
+import { cloudTest, fileHash, fixBranch, isEdit, Kept, noResult, repairRequest, stepField, stepKey, testCommand, type FixBranch } from './project'
 import { oneLine, plain } from './text'
 
 const ROUNDS = 3, MOST = 5
@@ -79,16 +80,48 @@ export async function runFix(parts: FixParts, o: { rounds: number; signal: Abort
 /** What the terminal knows at this moment. */
 export interface FixView { screen: CodeScreen | null; folder: string; away: boolean }
 const said = (s: CodeScreen): string => { const m = s.messages.filter((x) => x.from === 'me' || x.from === 'passed').at(-1); return m ? m.at + m.from : '' }
-const stepKey = (x: CodeScreen['steps'][number]): string => `${x.at}|${x.from}|${x.tool}|${x.input ?? ''}`
+/** The file an edit names, seen from the project folder. null: none, or not one of the project. */
+function editedFile(input: string, folder: string): string | null {
+  const name = stepField(input, 'file') ?? '', home = homedir()
+  const starts = [folder + '/', ...(folder.startsWith(home + '/') ? ['~' + folder.slice(home.length) + '/'] : []), './']
+  const file = name.slice(starts.find((s) => name.startsWith(s))?.length ?? 0)
+  return visibleProjectFile(file) ? file : null
+}
+/** The file may be a look ahead of its step: so many looks with a content no edit explains, and it is somebody else's. */
+const UNEXPLAINED = 3
 
 /** Follows the conversation: whose turn it is, whether it is still the same one, and what BLUE was allowed to edit in it. */
 export function createFixWatch(first: FixView) {
   let run = first.screen?.run ?? null, mark = first.screen ? said(first.screen) : '', key = first.screen?.turnKey
   const stopped = first.screen?.state === 'stopped'
   let phase: 'rest' | 'sent' | 'works' = 'rest', quiet: CodeScreen | null = null, before = new Set<string>()
-  const edits = new Map<string, string>()
+  let sentAt = 0, seen: CodeScreen | null = null
+  /** The files BLUE edits, with the content they may have. done: by an approved edit, not only named by one that waits. */
+  const files = new Map<string, { hash: string | null; done: boolean; odd: number }>(), counted = new Set<string>()
+  /** A file somebody else has written to, or null. */
+  const foreign = (s: CodeScreen, folder: string): string | null => {
+    for (const x of s.steps) {
+      if (!isEdit(x) || before.has(stepKey(x)) || counted.has(stepKey(x))) continue
+      const file = editedFile(x.input ?? '', folder), path = folder + '/' + file
+      if (x.state === 'done') {
+        counted.add(stepKey(x))
+        if (file) files.set(file, { hash: /^[0-9a-f]{64}$/.test(x.sha256 ?? '') ? x.sha256! : fileHash(path), done: true, odd: 0 })
+      } else if (file && x.state === 'working' && !files.has(file)) {
+        // The folder was clean when the request went out: what was written since then is not from this edit, which still waits.
+        let touched = true
+        try { touched = (lstatSync(path, { throwIfNoEntry: false })?.ctimeMs ?? 0) > sentAt } catch { /* counts as touched */ }
+        files.set(file, { hash: touched ? null : fileHash(path), done: false, odd: 0 })
+      }
+    }
+    for (const [file, f] of files) {
+      if (f.hash !== null && fileHash(folder + '/' + file) === f.hash) f.odd = 0
+      else if (++f.odd >= UNEXPLAINED) return file
+    }
+    return null
+  }
   return {
-    sending(s: CodeScreen | null): void { phase = 'sent'; quiet = null; before = new Set(s?.steps.map(stepKey)) },
+    /** A new round: what was approved before is committed and used up, the next change needs a yes of its own. */
+    sending(s: CodeScreen | null): void { phase = 'sent'; quiet = null; before = new Set(s?.steps.map(stepKey)); sentAt = Date.now(); files.clear() },
     get resting(): boolean { return phase === 'rest' },
     get started(): boolean { return phase !== 'sent' },
     /** The reason to end, or null. */
@@ -107,19 +140,21 @@ export function createFixWatch(first: FixView) {
       if (s.state === 'none' || (s.state === 'stopped' && !(stopped && phase === 'rest'))) return 'BLUE leállt.'
       if (phase === 'rest') return s.turnKey === key ? null : 'megváltozott a beszélgetés.'
       if (s.trouble) return 'BLUE hibával állt meg.'
-      for (const x of s.steps) if (x.state === 'done' && /(?:^|__)edit_machine$/.test(x.tool) && !before.has(stepKey(x))) edits.set(stepKey(x), x.input ?? '')
+      if (s !== seen) {
+        seen = s
+        const other = foreign(s, folder)
+        if (other) return `más is írt abba a fájlba, amelyet BLUE szerkeszt: ${oneLine(hideSecrets(other))}. Nem commitoltam.`
+      }
       if (s.state !== 'finished' || s.asks.length) { quiet = null; return null }
       // Two looks alike: the last steps and the marker of the turn may come one look late.
       if (quiet && quiet !== s && quiet.turnKey === s.turnKey) { phase = 'rest'; key = s.turnKey } else quiet = s
       return null
     },
-    /** An approved edit of this loop names the file. */
-    approved(file: string, folder: string): boolean {
-      if (!visibleProjectFile(file)) return false
-      const home = homedir(), names = [file, './' + file, folder + '/' + file, ...(folder.startsWith(home + '/') ? ['~' + folder.slice(home.length) + '/' + file] : [])]
-      // As a value of its own, "file: src/a.ts" or the same in JSON, not a mention in the edited text.
-      return [...edits.values()].some((input) => input.split('\n').some((line) => names.includes(line.replace(/^\w+: /, '')) || names.some((n) => new RegExp('"\\w+"\\s*:\\s*$').test(line.split(JSON.stringify(n))[0]!) && line.includes(JSON.stringify(n)))))
-    }
+    /** An approved edit of this round left the file with exactly this content. */
+    approved(file: string, hash: string | null): boolean {
+      const f = files.get(file)
+      return !!f?.done && f.hash !== null && f.hash === hash
+    },
   }
 }
 
@@ -150,7 +185,7 @@ export async function fixUntilGreen(host: FixHost, args: { rounds: number; comma
   ended.catch(() => { /* it may end while nobody waits for it */ })
   try {
     const at = await Promise.race([tools.branch(first.folder), ended])
-    const yes = await Promise.race([host.confirm(`Javító kör, legfeljebb ${args.rounds} javítással.\nTárhely: ${at.repo}\nÁg: ${at.branch}\nParancs: ${command}\nCommitolhatom és feltölthetem erre az ágra BLUE jóváhagyott szerkesztéseit, amíg ez a kör tart? A szerkesztéseket továbbra is egyenként hagyod jóvá. A projekt git-horgai (hookjai) nem futnak le.\nÍrd be: igen vagy nem. A „nem" után az első javításnál megállok.`), ended])
+    const yes = await Promise.race([host.confirm(`Javító kör, legfeljebb ${args.rounds} javítással.\nTárhely: ${at.repo}\nÁg: ${at.branch}\nParancs: ${command}\nCommitolhatom és feltölthetem erre az ágra BLUE jóváhagyott szerkesztéseit, amíg ez a kör tart? A szerkesztéseket továbbra is egyenként hagyod jóvá. Közben más ne írjon ugyanezekbe a fájlokba: ha észreveszem, megállok, de amit BLUE szerkesztése körül egy-két másodpercen belül mentenek beléjük, azt nem tudom megkülönböztetni, és az is felmehet. A projekt git-horgai (hookjai) nem futnak le.\nÍrd be: igen vagy nem. A „nem" után az első javításnál megállok.`), ended])
     const result = await runFix({
       async test() {
         const result = await tools.test(first.folder, command, signal)
@@ -166,12 +201,12 @@ export async function fixUntilGreen(host: FixHost, args: { rounds: number; comma
         send = host.ready()
       },
       async changed() {
-        const files = await at.changed(), other = files.filter((f) => !watch.approved(f, first.folder))
+        const files = await at.changed(), other = files.filter((f) => !watch.approved(f, fileHash(first.folder + '/' + f)))
         if (other.length) throw new Over('Olyan változás is van a mappában, amelyről nem látom, hogy BLUE jóváhagyott szerkesztése. Nem commitoltam: ' + other.slice(0, 5).map((f) => oneLine(hideSecrets(f))).join(', '))
         return files
       },
       warnings: at.warnings,
-      publish: yes ? (files) => at.publish(files, signal) : null,
+      publish: yes ? (files) => at.publish(files, signal, watch.approved) : null,
       say: host.say
     }, { rounds: args.rounds, signal, byHand: `Nézd át: /valtozasok. Ha jó, commitold és töltsd fel erre az ágra: ${at.branch}. Utána: /fix --auto ${command}` })
     return result.text

@@ -7,7 +7,7 @@ import { request } from 'node:http'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
 import type { CodePast, CodeScreen } from './shared/protocol'
-import { choose, kindOf } from './routing'
+import { choose, kindOf, taskOf } from './routing'
 import { followTask, readOutcomes } from './outcomes'
 import { activityRows, workLine } from './activity'
 import { remoteFix, workTree } from './project'
@@ -382,10 +382,12 @@ async function ask(text: string, shown = text, turnKey?: string, own?: { sent: b
   const here = folderNow(), folder = here === homedir() || odd(here) ? null : tilde(here), mark = `${screen?.state === 'running' || screen?.state === 'waiting' ? screen.run : ''}|${folder}`
   sending = shown
   draw()
+  // Before it goes out: the next look may already show the conversation it opens.
+  const undo = /^\/(?:undo|restore)\b/.test(shown) ? outcome.undoing(here, screen?.steps ?? []) : null
   try {
     // What a new conversation is started with; its task is followed to see how it ends. Of the commands only /code is a task.
-    const work = shown.replace(/^\/code\s+/, ''), fresh = !turnKey && screen?.brain && screen.state !== 'running' && screen.state !== 'waiting'
-    const used = fresh ? choose(shown, work.startsWith('/') ? [] : readOutcomes(here), autoModel ? undefined : screen!.brain!.next) : null
+    const work = taskOf(shown), fresh = !turnKey && screen?.brain && screen.state !== 'running' && screen.state !== 'waiting'
+    const used = fresh ? choose(work, work.startsWith('/') ? [] : readOutcomes(here), autoModel ? undefined : screen!.brain!.next) : null
     if (used && autoModel) {
       const next = used.brain
       await call('POST', '/brain', next.model + ' ' + next.effort)
@@ -400,12 +402,12 @@ async function ask(text: string, shown = text, turnKey?: string, own?: { sent: b
     } else await call('POST', '/ask', words)
     if (own) own.sent = true
     await look(true)
-    if (/^\/(?:undo|restore)\b/.test(shown)) outcome.undone(here)
-    else if (used && !work.startsWith('/')) outcome.started(here, away ? null : screen?.run, kindOf(work), used.brain)
+    if (used && !work.startsWith('/')) outcome.started(here, away ? null : screen?.run, kindOf(work), screen?.brain?.now ?? used.brain)
     told = `${screen?.run ?? ''}|${folder}`
     sending = null
   } catch (err) {
     sending = null
+    undo?.()
     tellFault(why(err))
     // Not lost: it can be sent again.
     giveBack(shown, null)

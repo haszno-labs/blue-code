@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { Kind, Outcome } from './outcomes'
 import type { Model } from './shared/brain'
-import { choose, chooseBrain, kindOf } from './routing'
+import { choose, chooseBrain, kindOf, taskOf } from './routing'
 
 const past = (kind: Kind, model: Model, good: number, bad: number): Outcome[] =>
   Array.from({ length: good + bad }, (_, i) => ({ kind, model, effort: 'medium' as const, ok: i < good, day: 1 }))
@@ -41,4 +41,12 @@ test('security, migration and concurrency never go below Opus', () => {
 test('the choice of the owner always wins', () => {
   const own = { model: 'haiku' as const, effort: 'low' as const }
   assert.deepEqual(choose('security migration', past('risky', 'haiku', 0, 9), own), { brain: own })
+})
+
+test('the kind looked up is the kind stored, also near the limits of length', () => {
+  for (const task of ['elírás ' + 'x'.repeat(140), 'x'.repeat(297)]) {
+    assert.equal(taskOf('/code ' + task), task)
+    assert.notEqual(kindOf('/code ' + task), kindOf(task))
+  }
+  assert.equal(taskOf('/plan x'), '/plan x')
 })

@@ -17,6 +17,9 @@ export function kindOf(task: string): Kind {
   return words.length >= 300 || FEATURE.test(words) ? 'feature' : 'small'
 }
 
+/** The task in what the owner typed. Its kind is looked up and stored by this same text: "/code " would count into the length. */
+export const taskOf = (shown: string): string => shown.replace(/^\/code\s+/, '')
+
 export function chooseBrain(task: string): Brain {
   const kind = kindOf(task)
   if (kind === 'risky' || kind === 'refactor') return { model: 'opus', effort: 'high' }

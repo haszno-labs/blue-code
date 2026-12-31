@@ -1,14 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import * as path from 'node:path'
 import type { CodeScreen } from './shared/protocol'
 import { fixArgs, fixUntilGreen, runFix, type FixParts, type FixTools } from './fix-loop'
-import { fixBranch, loosened } from './project'
+import { fileHash, fixBranch, loosened, remoteFix, stepField } from './project'
 import { git, pushed } from './project-fixture'
 
 const skip = process.platform === 'win32'
+/** For what is not about approval. */
+const any = (): boolean => true
 const red = (n: number) => ({ code: 1, log: `src/a.ts(${n},1): error TS2322: private words` })
 const green = { code: 0, log: '' }
 
@@ -48,8 +50,8 @@ test('the same failure again, or a repair that edits nothing, stops early', asyn
   assert.deepEqual([n.green, none.calls.join(' ')], [false, 'test repair'])
   assert.match(n.text, /nem változtatott/)
 })
-test('75, 78 and 96 are no result: not green, and not a round', async () => {
-  for (const code of [75, 78, 96]) {
+test('75, 78, 96 and a command that could not start are no result: not green, and not a round', async () => {
+  for (const code of [75, 78, 96, 126, 127]) {
     const p = play([{ code, log: red(1).log }]), r = await p.run()
     assert.deepEqual([r.green, r.rounds, p.calls.join(' ')], [false, 0, 'test'])
     assert.match(r.text, /Nincs eredmény/)
@@ -172,23 +174,23 @@ test('the branch: refuses what is protected, dirty or moved, and pushes only its
     const files = (await b.changed()).sort()
     assert.deepEqual(files, ['src/a.test.ts', 'src/a.ts', 'src/új fájl.ts'])
     assert.match((await b.warnings(files)).join(), /törölt tesztfájl/)
-    await assert.rejects(b.publish(['src/a.ts'], none), /más is változott/)
-    await assert.rejects(b.publish(files, AbortSignal.abort('Esc')))
+    await assert.rejects(b.publish(['src/a.ts'], none, any), /más is változott/)
+    await assert.rejects(b.publish(files, AbortSignal.abort('Esc'), any))
     const before = tip()
-    await b.publish(files, none)
+    await b.publish(files, none, any)
     assert.notEqual(tip(), before)
     assert.equal(git(at, 'rev-parse', 'HEAD', '@{upstream}').trim().split('\n').join(), [tip(), tip()].join())
 
     // A secret stays here, and the index is as it was.
     writeFileSync(path.join(at, 'src', 'a.ts'), 'const k = "ghp_' + 'a1B2'.repeat(9) + '"\n')
-    await assert.rejects(b.publish(['src/a.ts'], none), /titoknak/)
+    await assert.rejects(b.publish(['src/a.ts'], none, any), /titoknak/)
     assert.equal(git(at, 'diff', '--cached', '--name-only'), '')
 
     // Refused by the other side: the commit stays, nothing is forced.
     writeFileSync(path.join(at, 'src', 'a.ts'), 'd\n')
     writeFileSync(path.join(remote, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
     const kept = tip()
-    await assert.rejects(b.publish(['src/a.ts'], none), /megmaradt[^]*visszautasította/)
+    await assert.rejects(b.publish(['src/a.ts'], none, any), /megmaradt[^]*visszautasította/)
     assert.equal(tip(), kept)
     rmSync(path.join(remote, 'hooks', 'pre-receive'))
     git(at, 'push', '-q')
@@ -200,7 +202,146 @@ test('the branch: refuses what is protected, dirty or moved, and pushes only its
     git(other, 'push', '-q')
     appendFileSync(path.join(at, 'src', 'a.ts'), 'e\n')
     const head = git(at, 'rev-parse', 'HEAD')
-    await assert.rejects(c.publish(['src/a.ts'], none), /más is feltöltött/)
+    await assert.rejects(c.publish(['src/a.ts'], none, any), /más is feltöltött/)
     assert.equal(git(at, 'rev-parse', 'HEAD'), head)
   } finally { process.env.HOME = home; rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('the name of the file comes from its own field only', () => {
+  assert.equal(stepField('action: replace\nfile: src/a.ts\nnew: x\nfile: src/b.ts\nsrc/b.ts', 'file'), 'src/a.ts')
+  assert.equal(stepField('action: replace\nnew: x\nfile: src/a.ts', 'file'), 'src/a.ts')
+  assert.equal(stepField('action: replace\nnew: x\nfile: src/b.ts\nfile: src/a.ts', 'file'), null)
+  assert.equal(stepField('new: x\nfile: src/b.ts\nand so on…', 'file'), null)
+  assert.equal(stepField('{"file":"src/a.ts","new":"\\nfile: src/b.ts"}', 'file'), 'src/a.ts')
+  for (const none of ['{"new":"src/b.ts"}', '{"file":"src/b.ts"', '{"file":["src/b.ts"]}', 'new: x\nsrc/b.ts', '']) assert.equal(stepField(none, 'file'), null)
+})
+
+/** One round in a real folder with a GitHub that only plays. at: what happens while BLUE works; edit: its step, done or waiting. */
+async function real(play: (t: { file: string; at: string; edit(state: 'working' | 'done', more?: { input?: string; at?: string; sha256?: string }): void; looks(): Promise<void> }) => Promise<void>, before?: (at: string) => void) {
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'fix-'))), home = process.env.HOME
+  process.env.HOME = dir
+  const { at, remote } = pushed(dir), file = path.join(at, 'src', 'a.ts'), end = new AbortController()
+  if (before) { before(at); git(at, 'add', '.'); git(at, 'commit', '-qm', 'alap'); git(at, 'push', '-q') }
+  const tip = (): string => git(remote, 'rev-parse', 'claude/javitas'), old = tip()
+  const view = { screen: { ...START }, folder: at, away: false }, refresh = setInterval(() => { view.screen = { ...view.screen } }, 5)
+  const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const gh = { repo: () => 'o/r', get: async (args: string[]) => /\/rules\//.test(args[1]!) ? '[]' : JSON.stringify({ default_branch: 'main', protected: false }) }
+  let tests = 0
+  try {
+    const text = await fixUntilGreen({
+      end, view: () => ({ ...view }), say: () => {}, confirm: async () => true,
+      ready: () => async () => {
+        view.screen = { ...view.screen, run: 'r2', state: 'running', turnKey: 'w', messages: [{ at: 'm', from: 'passed', text: '…' }] }
+        void (async () => {
+          await wait(20)
+          await play({ file, at, looks: () => wait(60), edit: (state, more = {}) => {
+            const step = { at: more.at ?? 's', from: 'BLUE', tool: 'edit_machine', state, input: more.input ?? 'action: replace\nfile: src/a.ts\nnew: b', sha256: more.sha256 }
+            view.screen = { ...view.screen, steps: [...view.screen.steps.filter((x) => x.at !== step.at), step] }
+          } })
+          view.screen = { ...view.screen, state: 'finished', turnKey: 'k2' }
+        })()
+        return true
+      }
+    }, { rounds: 1, command: 'npm test' }, { branch: (f) => fixBranch(f, gh), test: async () => ++tests === 1 ? red(1) : green, tick: 1, wait: 2000 }).catch((e: Error) => e.message)
+    return { text, pushed: tip() !== old, there: git(remote, 'show', 'claude/javitas:src/a.ts') }
+  } finally { clearInterval(refresh); process.env.HOME = home; rmSync(dir, { recursive: true, force: true }) }
+}
+test('an approved edit is pushed, also after it waited for its yes and with another one behind it', { skip }, async () => {
+  const r = await real(async (t) => {
+    t.edit('working'); await t.looks()
+    writeFileSync(t.file, 'b\n'); t.edit('done'); await t.looks()
+    t.edit('working', { at: 's2' }); await t.looks()
+    writeFileSync(t.file, 'c\n'); t.edit('done', { at: 's2' })
+  })
+  assert.match(r.text, /Zöld a teszt/)
+  assert.equal(r.there, 'c\n')
+})
+test('what somebody else writes into the approved file is not pushed', { skip }, async () => {
+  const owner = 'b\nOWNER HALF DONE\n'
+  const cases: Parameters<typeof real>[0][] = [
+    // After the edit.
+    async (t) => { writeFileSync(t.file, 'b\n'); t.edit('done'); await t.looks(); writeFileSync(t.file, owner); await t.looks() },
+    // Before the first edit, and between two: BLUE's own would carry it along.
+    async (t) => { writeFileSync(t.file, owner); t.edit('working'); await t.looks(); t.edit('done') },
+    async (t) => { t.edit('working'); await t.looks(); writeFileSync(t.file, owner); await t.looks(); t.edit('done') },
+    async (t) => { writeFileSync(t.file, 'b\n'); t.edit('done'); await t.looks(); t.edit('working', { at: 's2' }); writeFileSync(t.file, owner); await t.looks(); t.edit('done', { at: 's2' }) },
+    // The app tells what the edit left: no gap.
+    async (t) => { writeFileSync(t.file, 'b\n'); const sha256 = fileHash(t.file)!; writeFileSync(t.file, owner); t.edit('done', { sha256 }) },
+    // A file that only stands in the text of an edit.
+    async (t) => { writeFileSync(t.file, owner); t.edit('done', { input: '{"file":"src/b.ts","new":"src/a.ts"}' }) },
+    async (t) => { writeFileSync(t.file, owner); t.edit('done', { input: 'file: src/b.ts\nnew: x\nsrc/a.ts' }) }
+  ]
+  for (const [i, play] of cases.entries()) {
+    const r = await real(play)
+    assert.equal(r.pushed, false, `${i}: ${r.text}`)
+    assert.match(r.text, /más is írt|nem látom, hogy BLUE jóváhagyott/)
+  }
+})
+test('approval is used up by the commit', async () => {
+  // The same change comes back in round 2, but BLUE edits another file there.
+  let n = 0
+  const t = talk({ get step() { return ++n === 1 ? 'file: src/a.ts' : 'file: src/b.ts' } })
+  assert.match(await t.text, /nem látom, hogy BLUE jóváhagyott/)
+  assert.equal(t.published.length, 1)
+})
+test('the question tells what gap is left', async () => {
+  const t = talk()
+  await t.text
+  assert.match(t.questions[0]!, /egy-két másodpercen belül[^]*nem tudom megkülönböztetni/)
+})
+test('a secret is found whatever the attributes, the bytes or the name; what is no text stays here', { skip }, async () => {
+  const token = 'ghp_' + 'a1B2'.repeat(9), attributes = (at: string): void => writeFileSync(path.join(at, '.gitattributes'), 'src/a.ts -diff\nsrc/c.ts binary\n')
+  const cases: [string, string | Buffer, RegExp][] = [
+    ['src/a.ts', `const k = "${token}"\n`, /titoknak/], ['src/c.ts', `const k = "${token}"\n`, /titoknak/],
+    ['src/n.ts', `\0\nconst k = "${token}"\n`, /titoknak/], [`src/${token}.ts`, 'x\n', /titoknak/], [`src/${token}.ts`, '', /nevében titoknak/],
+    ['src/n.ts', Buffer.from(`const k = "${token}"\n`, 'utf16le'), /titoknak|nem olvasható/], ['src/n.ts', 'a\0b\n', /nem olvasható/], ['src/n.ts', Buffer.from([0x61, 0xe1, 0x0a]), /nem olvasható/]
+  ]
+  for (const [name, content, why] of cases) {
+    const r = await real(async (t) => { writeFileSync(path.join(t.at, name), content); t.edit('done', { input: 'file: ' + name }) }, attributes)
+    assert.equal(r.pushed, false, name)
+    assert.match(r.text, why)
+    assert.ok(!r.text.includes(token))
+  }
+  const fine = await real(async (t) => { writeFileSync(t.file, 'b\n'); t.edit('done') }, attributes)
+  assert.equal(fine.there, 'b\n')
+})
+test('publish looks at the staged content, its rights and the protection once more', { skip }, async () => {
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'fix-'))), home = process.env.HOME
+  process.env.HOME = dir
+  try {
+    const { at, remote } = pushed(dir), file = path.join(at, 'src', 'a.ts'), none = new AbortController().signal, tip = (): string => git(remote, 'rev-parse', 'claude/javitas')
+    let shut = false
+    const gh = { repo: () => 'o/r', get: async (args: string[]) => { if (/\/rules\//.test(args[1]!)) return '[]'; return JSON.stringify({ default_branch: 'main', protected: shut }) } }
+    const b = await fixBranch(at, gh), old = tip(), head = git(at, 'rev-parse', 'HEAD')
+    writeFileSync(file, 'b\n')
+    const hash = fileHash(file), yes = (f: string, h: string): boolean => f === 'src/a.ts' && h === hash
+    shut = true
+    await assert.rejects(b.publish(['src/a.ts'], none, yes), /Közben védett/)
+    shut = false
+    writeFileSync(file, 'b\nmás\n')
+    await assert.rejects(b.publish(['src/a.ts'], none, yes), /nem BLUE jóváhagyott/)
+    writeFileSync(file, 'b\n')
+    chmodSync(file, 0o755)
+    await assert.rejects(b.publish(['src/a.ts'], none, yes), /nem BLUE jóváhagyott/)
+    chmodSync(file, 0o644)
+    rmSync(file)
+    await assert.rejects(b.publish(['src/a.ts'], none, yes), /nem BLUE jóváhagyott/)
+    assert.deepEqual([tip(), git(at, 'rev-parse', 'HEAD'), git(at, 'diff', '--cached', '--name-only')], [old, head, ''])
+    // Line ends git changes on its own are no foreign work.
+    git(at, 'config', 'core.autocrlf', 'true')
+    writeFileSync(file, 'b\r\nc\r\n')
+    const crlf = fileHash(file)
+    await b.publish(['src/a.ts'], none, (_f, h) => h === crlf)
+    assert.equal(git(remote, 'show', 'claude/javitas:src/a.ts'), 'b\nc\n')
+  } finally { process.env.HOME = home; rmSync(dir, { recursive: true, force: true }) }
+})
+test('a command that could not start gives no draft either', { skip }, async () => {
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'fix-'))), { HOME, PATH } = process.env
+  Object.assign(process.env, { HOME: dir, PATH: path.join(dir, 'bin') + ':' + PATH })
+  try {
+    const { at } = pushed(dir)
+    mkdirSync(path.join(dir, 'bin'))
+    writeFileSync(path.join(dir, 'bin', 'fcc-worker'), '#!/bin/sh\necho "sh: vitets: not found"\nexit 127\n', { mode: 0o755 })
+    await assert.rejects(remoteFix(at, 'npx vitets'), /Nincs felhős teszteredmény/)
+  } finally { Object.assign(process.env, { HOME, PATH }); rmSync(dir, { recursive: true, force: true }) }
 })
