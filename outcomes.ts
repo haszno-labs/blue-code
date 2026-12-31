@@ -6,7 +6,6 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { EFFORTS, MODELS, type Brain, type Effort, type Model } from './shared/brain'
 import type { CodeScreen } from './shared/protocol'
-import { isEdit, stepField, stepKey } from './project'
 
 export const KINDS = ['typo', 'small', 'feature', 'refactor', 'risky'] as const
 export type Kind = (typeof KINDS)[number]
@@ -81,15 +80,15 @@ export function followTask(env = process.env) {
       busy = true
       undo = null
     },
-    seen(s: Pick<CodeScreen, 'run' | 'state' | 'trouble' | 'steps'>): void {
+    seen(s: Pick<CodeScreen, 'run' | 'state' | 'trouble' | 'written'>): void {
       busy = s.state === 'running' || s.state === 'waiting'
       if (!task) return
       if (undo) {
         // The undo may open a conversation of its own, which is still about this task. Errors in it are not the task's.
         if (s.run && s.run !== task.run && !undo.moved) { task.run = s.run; undo.moved = true }
         if (s.run !== task.run) task = undo = null
-        // Each step may still be refused: only one that is done has undone something.
-        else if (s.steps.some((x) => x.state === 'done' && isEdit(x) && !undo!.before.has(stepKey(x)) && (x.input === undefined || /^(?:undo|restore)$/.test(stepField(x.input, 'action') ?? '')))) {
+        // It may still be refused: only what the app has written back counts.
+        else if (s.written?.some((w) => w.back && !undo!.before.has(w.id))) {
           end(false)
           undo = null
         }
@@ -97,11 +96,11 @@ export function followTask(env = process.env) {
       // Signed out or a used-up plan says nothing about the model.
       else if (!busy && s.trouble === 'other') end(false)
     },
-    /** /undo or /restore is about to be sent; steps: those already there. Returns what takes it back when it did not go out. */
-    undoing(folder: string, steps: CodeScreen['steps']): () => void {
+    /** /undo or /restore is about to be sent; written: what was there before. Returns what takes it back when it did not go out. */
+    undoing(folder: string, written: CodeScreen['written']): () => void {
       const was = undo
       if (!same(folder)) return () => {}
-      undo = { before: new Set(steps.map(stepKey)), moved: false }
+      undo = { before: new Set(written?.map((w) => w.id)), moved: false }
       return () => { undo = was }
     },
     /** While BLUE still works, a test says nothing about what it will have done. */

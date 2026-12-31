@@ -11,6 +11,8 @@ export interface ControlStatus {
   /** Of the plan under way. */
   steps?: { name: string; state: string }[]
 }
+/** One file as one approved edit found and left it: SHA-256 (hex) of the whole file, null where there is none. folder: absolute, file: relative with /. back: it undid an edit. */
+export interface CodeWrite { id: string; folder: string; file: string; was: string | null; is: string | null; back?: true }
 /** What BLUE Code shows (src/blue-code): the conversation of the run, what was done in it, and the agents of the computer. */
 export interface CodeScreen {
   /** BLUE's last turn ended with an error, and it has been told nothing since. signin: Claude Code is signed out, limit: the plan is used up. Missing: nothing is wrong, or an older app. */
@@ -24,8 +26,9 @@ export interface CodeScreen {
   shop: string | null
   /** me: typed by the owner in the app or on the phone. passed: came through this socket from whichever program, or its words are not for here. */
   messages: { at: string; from: 'me' | 'passed' | 'blue' | 'app'; text: string }[]
-  steps: { at: string; from: string; tool: string; state: 'working' | 'done' | 'refused' | 'failed'; input?: string; output?: string
-    /** Of a finished edit_machine: SHA-256 (hex) of the whole file as this edit left it. Missing: no file is left, or an older app. */ sha256?: string }[]
+  steps: { at: string; from: string; tool: string; state: 'working' | 'done' | 'refused' | 'failed'; input?: string; output?: string }[]
+  /** What edit_machine has really written after the owner's yes, the oldest first. A step is no proof: it is done once the owner is asked. Missing: an older app. */
+  written?: CodeWrite[]
   /** id: tmux:<server>:%<panel>, or null for one of BLUE's own team. */
   agents: { id: string | null; name: string; project: string | null; state: 'working' | 'waiting' | 'idle' }[]
   /** What waits for the owner's yes, in a line each. It cannot be given here. */

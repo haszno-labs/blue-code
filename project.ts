@@ -4,7 +4,6 @@ import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import type { CodeScreen } from './shared/protocol'
 import { createSafeGit } from './shared/git'
 import { createGh, githubRepo } from './shared/github'
 import { hideSecrets } from './shared/hide'
@@ -32,24 +31,6 @@ export async function workTree(folder: string, task: string): Promise<string> {
 
 /** The cloud gave no result: neither green nor red. 126 and 127: the command itself could not be started. */
 export const noResult = (code: number): boolean => [75, 78, 96, 126, 127].includes(code)
-
-type Step = CodeScreen['steps'][number]
-export const stepKey = (x: Step): string => `${x.at}|${x.from}|${x.tool}|${x.input ?? ''}`
-export const isEdit = (x: Step): boolean => /(?:^|__)edit_machine$/.test(x.tool)
-/** One field of a step's input: JSON, or "name: value" lines. An edited text may hold such a line too, so in doubt null. */
-export function stepField(input: string, name: string): string | null {
-  if (/^\s*\{/.test(input)) {
-    try {
-      const value = (JSON.parse(input) as Record<string, unknown>)[name]
-      return typeof value === 'string' ? value : null
-    } catch { return null }
-  }
-  const lines = input.split('\n'), at = lines.flatMap((l, i) => l.startsWith(name + ': ') ? [i] : []), first = at[0]
-  if (first === undefined) return null
-  // Behind fields of one line it is the real one. Behind a text only when there is no other, and the end was not cut off.
-  const sure = lines.slice(0, first).every((l) => /^(?:action|name|file|project|folder|machine): /.test(l)) || (at.length === 1 && !/(?:…|\.\.\.)\s*$/.test(input))
-  return sure ? lines[first]!.slice(name.length + 2) : null
-}
 
 /** What approval is tied to: the content, or that there is no file. null: no ordinary file, or it cannot be read. */
 export const GONE = 'gone'
@@ -155,8 +136,8 @@ export interface FixBranch {
   /** The files that differ from the last commit of the loop. Throws when that commit is no longer the newest. */
   changed(): Promise<string[]>
   warnings(files: string[]): Promise<string[]>
-  /** Commits exactly these files and pushes them, never by force. approved: whether this content of the file (fileHash) may go. */
-  publish(files: string[], signal: AbortSignal, approved: (file: string, hash: string) => boolean): Promise<void>
+  /** Commits exactly these files and pushes them, never by force. approved: whether this content of the file (fileHash) may go; from: what the last commit holds, with either line ends. */
+  publish(files: string[], signal: AbortSignal, approved: (file: string, hash: string, from: string[]) => boolean): Promise<void>
 }
 /** gh: instead of asking GitHub; for tests. */
 export async function fixBranch(folder: string, gh: { repo(url: string): string | null; get: ((args: string[]) => Promise<string>) | null } = { repo: githubRepo, get: createGh({ env: process.env, gh: 'gh' }) }): Promise<FixBranch> {
@@ -232,12 +213,16 @@ export async function fixBranch(folder: string, gh: { repo(url: string): string 
         for (let i = 0; i + 1 < raw.length; i += 2) {
           const [was, mode, , id] = raw[i]!.slice(1).split(' '), file = raw[i + 1]!, foreign = 'Olyan változás is van a mappában, amely nem BLUE jóváhagyott szerkesztése. Nem commitoltam.'
           if (!files.includes(file)) throw new Error(foreign)
-          if (mode === '000000') { if (approved(file, GONE)) continue; throw new Error(foreign) }
+          const from = was === '000000' ? [GONE] : await (async () => {
+            const old = await git.run(root, ['cat-file', 'blob', head + ':' + file])
+            return [old, old.replace(/\r?\n/g, '\r\n')].map((t) => contentHash(Buffer.from(t)))
+          })()
+          if (mode === '000000') { if (approved(file, GONE, from)) continue; throw new Error(foreign) }
           if (hideSecrets(file) !== file) throw new Error('Egy fájl nevében titoknak látszó szöveg van. Nem commitoltam.')
           // A link, a submodule or new rights are no edit of a text.
           if (!/^100/.test(mode!) || mode !== (was === '000000' ? '100644' : was)) throw new Error(foreign)
           const bytes = readFileSync(join(root, file))
-          if (!isBlob(id!, bytes) || !approved(file, contentHash(bytes))) throw new Error(foreign)
+          if (!isBlob(id!, bytes) || !approved(file, contentHash(bytes), from)) throw new Error(foreign)
           try { if (bytes.includes(0)) throw new Error(); new TextDecoder('utf-8', { fatal: true }).decode(bytes) } catch { throw new Error('Egy fájl nem olvasható szövegként, ezért nem tudom megnézni, van-e benne titok. Nem commitoltam.') }
         }
         signal.throwIfAborted()

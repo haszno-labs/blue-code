@@ -1,10 +1,7 @@
 // /fix --auto: test, repair, test again, until it is green or the rounds are used up. It commits and pushes, so every doubt ends it.
-import { lstatSync } from 'node:fs'
-import { homedir } from 'node:os'
 import type { CodeScreen } from './shared/protocol'
 import { hideSecrets } from './shared/hide'
-import { visibleProjectFile } from './shared/inspect'
-import { cloudTest, fileHash, fixBranch, isEdit, Kept, noResult, repairRequest, stepField, stepKey, testCommand, type FixBranch } from './project'
+import { cloudTest, fileHash, fixBranch, GONE, Kept, noResult, repairRequest, testCommand, type FixBranch } from './project'
 import { oneLine, plain } from './text'
 
 const ROUNDS = 3, MOST = 5
@@ -80,48 +77,24 @@ export async function runFix(parts: FixParts, o: { rounds: number; signal: Abort
 /** What the terminal knows at this moment. */
 export interface FixView { screen: CodeScreen | null; folder: string; away: boolean }
 const said = (s: CodeScreen): string => { const m = s.messages.filter((x) => x.from === 'me' || x.from === 'passed').at(-1); return m ? m.at + m.from : '' }
-/** The file an edit names, seen from the project folder. null: none, or not one of the project. */
-function editedFile(input: string, folder: string): string | null {
-  const name = stepField(input, 'file') ?? '', home = homedir()
-  const starts = [folder + '/', ...(folder.startsWith(home + '/') ? ['~' + folder.slice(home.length) + '/'] : []), './']
-  const file = name.slice(starts.find((s) => name.startsWith(s))?.length ?? 0)
-  return visibleProjectFile(file) ? file : null
-}
-/** The file may be a look ahead of its step: so many looks with a content no edit explains, and it is somebody else's. */
-const UNEXPLAINED = 3
-
 /** Follows the conversation: whose turn it is, whether it is still the same one, and what BLUE was allowed to edit in it. */
 export function createFixWatch(first: FixView) {
   let run = first.screen?.run ?? null, mark = first.screen ? said(first.screen) : '', key = first.screen?.turnKey
   const stopped = first.screen?.state === 'stopped'
   let phase: 'rest' | 'sent' | 'works' = 'rest', quiet: CodeScreen | null = null, before = new Set<string>()
-  let sentAt = 0, seen: CodeScreen | null = null
-  /** The files BLUE edits, with the content they may have. done: by an approved edit, not only named by one that waits. */
-  const files = new Map<string, { hash: string | null; done: boolean; odd: number }>(), counted = new Set<string>()
-  /** A file somebody else has written to, or null. */
-  const foreign = (s: CodeScreen, folder: string): string | null => {
-    for (const x of s.steps) {
-      if (!isEdit(x) || before.has(stepKey(x)) || counted.has(stepKey(x))) continue
-      const file = editedFile(x.input ?? '', folder), path = folder + '/' + file
-      if (x.state === 'done') {
-        counted.add(stepKey(x))
-        if (file) files.set(file, { hash: /^[0-9a-f]{64}$/.test(x.sha256 ?? '') ? x.sha256! : fileHash(path), done: true, odd: 0 })
-      } else if (file && x.state === 'working' && !files.has(file)) {
-        // The folder was clean when the request went out: what was written since then is not from this edit, which still waits.
-        let touched = true
-        try { touched = (lstatSync(path, { throwIfNoEntry: false })?.ctimeMs ?? 0) > sentAt } catch { /* counts as touched */ }
-        files.set(file, { hash: touched ? null : fileHash(path), done: false, odd: 0 })
-      }
+  /** What BLUE's edits of this round made of each file. was: what the first one found; null: something else was written between two of them. */
+  const files = new Map<string, { was: string; is: string } | null>()
+  const take = (s: CodeScreen, folder: string): void => {
+    for (const w of s.written ?? []) {
+      if (before.has(w.id)) continue
+      before.add(w.id)
+      const was = w.was ?? GONE, is = w.is ?? GONE, old = files.get(w.file)
+      if (w.folder === folder) files.set(w.file, old === undefined ? { was, is } : old?.is === was ? { was: old.was, is } : null)
     }
-    for (const [file, f] of files) {
-      if (f.hash !== null && fileHash(folder + '/' + file) === f.hash) f.odd = 0
-      else if (++f.odd >= UNEXPLAINED) return file
-    }
-    return null
   }
   return {
     /** A new round: what was approved before is committed and used up, the next change needs a yes of its own. */
-    sending(s: CodeScreen | null): void { phase = 'sent'; quiet = null; before = new Set(s?.steps.map(stepKey)); sentAt = Date.now(); files.clear() },
+    sending(s: CodeScreen | null): void { phase = 'sent'; quiet = null; before = new Set(s?.written?.map((w) => w.id)); files.clear() },
     get resting(): boolean { return phase === 'rest' },
     get started(): boolean { return phase !== 'sent' },
     /** The reason to end, or null. */
@@ -140,20 +113,16 @@ export function createFixWatch(first: FixView) {
       if (s.state === 'none' || (s.state === 'stopped' && !(stopped && phase === 'rest'))) return 'BLUE leállt.'
       if (phase === 'rest') return s.turnKey === key ? null : 'megváltozott a beszélgetés.'
       if (s.trouble) return 'BLUE hibával állt meg.'
-      if (s !== seen) {
-        seen = s
-        const other = foreign(s, folder)
-        if (other) return `más is írt abba a fájlba, amelyet BLUE szerkeszt: ${oneLine(hideSecrets(other))}. Nem commitoltam.`
-      }
+      take(s, folder)
       if (s.state !== 'finished' || s.asks.length) { quiet = null; return null }
       // Two looks alike: the last steps and the marker of the turn may come one look late.
       if (quiet && quiet !== s && quiet.turnKey === s.turnKey) { phase = 'rest'; key = s.turnKey } else quiet = s
       return null
     },
-    /** An approved edit of this round left the file with exactly this content. */
-    approved(file: string, hash: string | null): boolean {
+    /** Approved edits of this round alone made exactly this content, out of one of `from` when that is given. */
+    approved(file: string, hash: string | null, from?: string[]): boolean {
       const f = files.get(file)
-      return !!f?.done && f.hash !== null && f.hash === hash
+      return !!f && f.is === hash && (!from || from.includes(f.was))
     },
   }
 }
@@ -174,6 +143,7 @@ const TOOLS: FixTools = { branch: (folder) => fixBranch(folder), test: cloudTest
 export async function fixUntilGreen(host: FixHost, args: { rounds: number; command: string }, tools: FixTools = TOOLS): Promise<string> {
   const first = host.view(), { signal } = host.end, command = testCommand(args.command)
   if (first.screen?.state === 'running' || first.screen?.asks.length) throw new Error('Várd meg, amíg BLUE végez, és utána indítsd a javító kört.')
+  if (first.screen && !first.screen.written) throw new Error('A javító körhöz frissítsd a Haszno appot: ez a változat nem mondja meg, mit írt ki BLUE. Egyetlen javításhoz elég: /fix ' + command)
   const watch = createFixWatch(first)
   let send = host.ready(), rested: (() => void) | null = null, told = false
   const timer = setInterval(() => {
@@ -185,7 +155,7 @@ export async function fixUntilGreen(host: FixHost, args: { rounds: number; comma
   ended.catch(() => { /* it may end while nobody waits for it */ })
   try {
     const at = await Promise.race([tools.branch(first.folder), ended])
-    const yes = await Promise.race([host.confirm(`Javító kör, legfeljebb ${args.rounds} javítással.\nTárhely: ${at.repo}\nÁg: ${at.branch}\nParancs: ${command}\nCommitolhatom és feltölthetem erre az ágra BLUE jóváhagyott szerkesztéseit, amíg ez a kör tart? A szerkesztéseket továbbra is egyenként hagyod jóvá. Közben más ne írjon ugyanezekbe a fájlokba: ha észreveszem, megállok, de amit BLUE szerkesztése körül egy-két másodpercen belül mentenek beléjük, azt nem tudom megkülönböztetni, és az is felmehet. A projekt git-horgai (hookjai) nem futnak le.\nÍrd be: igen vagy nem. A „nem" után az első javításnál megállok.`), ended])
+    const yes = await Promise.race([host.confirm(`Javító kör, legfeljebb ${args.rounds} javítással.\nTárhely: ${at.repo}\nÁg: ${at.branch}\nParancs: ${command}\nCommitolhatom és feltölthetem erre az ágra BLUE jóváhagyott szerkesztéseit, amíg ez a kör tart? A szerkesztéseket továbbra is egyenként hagyod jóvá. Közben más ne írjon ugyanezekbe a fájlokba: ha más is módosította őket, megállok, és nem töltök fel semmit. A projekt git-horgai (hookjai) nem futnak le.\nÍrd be: igen vagy nem. A „nem" után az első javításnál megállok.`), ended])
     const result = await runFix({
       async test() {
         const result = await tools.test(first.folder, command, signal)

@@ -383,7 +383,7 @@ async function ask(text: string, shown = text, turnKey?: string, own?: { sent: b
   sending = shown
   draw()
   // Before it goes out: the next look may already show the conversation it opens.
-  const undo = /^\/(?:undo|restore)\b/.test(shown) ? outcome.undoing(here, screen?.steps ?? []) : null
+  const undo = /^\/(?:undo|restore)\b/.test(shown) ? outcome.undoing(here, screen?.written) : null
   try {
     // What a new conversation is started with; its task is followed to see how it ends. Of the commands only /code is a task.
     const work = taskOf(shown), fresh = !turnKey && screen?.brain && screen.state !== 'running' && screen.state !== 'waiting'

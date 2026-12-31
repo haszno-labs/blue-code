@@ -13,7 +13,7 @@ function place(t: { after(f: () => void): void }) {
   return { root, project, env, file: () => join(dir, readdirSync(dir)[0]!) }
 }
 const task = { kind: 'small' as const, model: 'sonnet' as const, effort: 'medium' as const, ok: true }
-const step = (action: string, state: 'working' | 'done' | 'refused' = 'done', at = '1') => ({ at, from: 'BLUE', tool: 'mcp__blue__edit_machine', state, input: 'action: ' + action })
+const wrote = (id = '1', back = true) => ({ id, folder: '/p', file: 'a.ts', was: 'x', is: 'y', ...(back ? { back: true as const } : {}) })
 
 test('only the five facts are stored, per project, at most 200 and for 90 days', (t) => {
   const { root, project, env, file } = place(t), DAY = 86_400_000
@@ -50,57 +50,57 @@ test('an outcome counts only from facts', (t) => {
   // Done, as the model says, or signed out, or out of plan: nothing.
   begin()
   follow.fixed(project, true)
-  for (const trouble of [undefined, 'signin', 'limit'] as const) follow.seen({ run: 'r', state: 'finished', trouble, steps: [] })
+  for (const trouble of [undefined, 'signin', 'limit'] as const) follow.seen({ run: 'r', state: 'finished', trouble, written: [] })
   assert.deepEqual(oks(), [])
   // A green test is a success once; an undo after it overrules it.
   follow.fixed(project, true)
   follow.fixed(project, true)
   assert.deepEqual(oks(), [true])
   follow.undoing(project, [])
-  for (let i = 0; i < 2; i++) follow.seen({ run: 'r', state: 'finished', steps: [step('undo')] })
+  for (let i = 0; i < 2; i++) follow.seen({ run: 'r', state: 'finished', written: [wrote()] })
   assert.deepEqual(oks(), [false])
   begin()
-  follow.seen({ run: 'r', state: 'finished', trouble: 'other', steps: [] })
-  follow.seen({ run: 'r', state: 'finished', trouble: 'other', steps: [] })
+  follow.seen({ run: 'r', state: 'finished', trouble: 'other', written: [] })
+  follow.seen({ run: 'r', state: 'finished', trouble: 'other', written: [] })
   assert.deepEqual(oks(), [false, false])
   begin()
-  follow.seen({ run: 'r', state: 'finished', steps: [] })
+  follow.seen({ run: 'r', state: 'finished', written: [] })
   follow.fixed(project, false)
   follow.fixed(project, true)
   assert.deepEqual(oks(), [false, false, false])
   // Another conversation: what happens there is not about this task.
   begin()
-  follow.seen({ run: 'else', state: 'finished', trouble: 'other', steps: [] })
+  follow.seen({ run: 'else', state: 'finished', trouble: 'other', written: [] })
   follow.undoing(project, [])
-  follow.seen({ run: 'else', state: 'finished', steps: [step('undo')] })
+  follow.seen({ run: 'else', state: 'finished', written: [wrote()] })
   assert.equal(oks().length, 3)
 })
 
 test('an undo counts when it is done, also in a conversation of its own', (t) => {
   const { project, env } = place(t), follow = followTask(env)
   const oks = () => readOutcomes(project, env).map((o) => o.ok)
-  const begin = () => { follow.started(project, 'r1', 'small', { model: 'sonnet', effort: 'medium' }); follow.seen({ run: 'r1', state: 'finished', steps: [] }) }
+  const begin = () => { follow.started(project, 'r1', 'small', { model: 'sonnet', effort: 'medium' }); follow.seen({ run: 'r1', state: 'finished', written: [] }) }
   begin()
   follow.fixed(project, true)
   follow.undoing(project, [])
-  follow.seen({ run: 'r2', state: 'running', steps: [step('undo', 'working')] })
+  follow.seen({ run: 'r2', state: 'running', written: [] })
   assert.deepEqual(oks(), [true])
   // Refused: the success stands. A second try that is carried out overrules it.
-  follow.seen({ run: 'r2', state: 'finished', trouble: 'other', steps: [step('undo', 'refused')] })
+  follow.seen({ run: 'r2', state: 'finished', trouble: 'other', written: [] })
   assert.deepEqual(oks(), [true])
-  follow.undoing(project, [step('undo', 'refused')])
+  follow.undoing(project, [])
   // A look on the way still shows the conversation before.
-  follow.seen({ run: 'r2', state: 'finished', steps: [step('undo', 'refused')] })
-  follow.seen({ run: 'r3', state: 'finished', steps: [step('checkpoint'), step('restore', 'done', '2')] })
+  follow.seen({ run: 'r2', state: 'finished', written: [] })
+  follow.seen({ run: 'r3', state: 'finished', written: [wrote('2', false), wrote('3')] })
   assert.deepEqual(oks(), [false])
   // An old undo is not this one, and one that did not go out is none.
   begin()
-  follow.undoing(project, [step('undo')])
-  follow.seen({ run: 'r1', state: 'finished', steps: [step('undo')] })
+  follow.undoing(project, [wrote()])
+  follow.seen({ run: 'r1', state: 'finished', written: [wrote()] })
   assert.equal(oks().length, 1)
   begin()
   follow.undoing(project, [])()
-  follow.seen({ run: 'r2', state: 'finished', steps: [step('undo')] })
+  follow.seen({ run: 'r2', state: 'finished', written: [wrote()] })
   assert.equal(oks().length, 1)
 })
 
@@ -110,7 +110,7 @@ test('a result from another worktree is not about this task', (t) => {
   mkdirSync(sub)
   writeFileSync(join(tree, '.git'), `gitdir: ${join(project, '.git', 'worktrees', 'w')}\n`)
   follow.started(project, 'r', 'small', { model: 'sonnet', effort: 'medium' })
-  follow.seen({ run: 'r', state: 'finished', steps: [] })
+  follow.seen({ run: 'r', state: 'finished', written: [] })
   follow.fixed(tree, false)
   assert.equal(readOutcomes(project, env).length, 0)
   follow.fixed(sub, false)

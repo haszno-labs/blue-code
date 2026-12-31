@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import * as path from 'node:path'
-import type { CodeScreen } from './shared/protocol'
+import type { CodeScreen, CodeWrite } from './shared/protocol'
 import { fixArgs, fixUntilGreen, runFix, type FixParts, type FixTools } from './fix-loop'
-import { fileHash, fixBranch, loosened, remoteFix, stepField } from './project'
+import { fileHash, fixBranch, GONE, loosened, remoteFix } from './project'
 import { git, pushed } from './project-fixture'
 
 const skip = process.platform === 'win32'
@@ -81,9 +81,9 @@ test('what makes a check easier is seen in the patch', () => {
   assert.match(loosened(patch('package.json', '@@ -1 +1 @@\n-a\n+b')).join(), /beállítása/)
 })
 
-const START: CodeScreen = { run: 'r1', state: 'finished', turnKey: 'k1', shop: null, messages: [{ at: '1', from: 'passed', text: 'x' }], steps: [], agents: [], asks: [], context: null }
-/** The whole loop over a played conversation: BLUE's edit shows as a step, like in the app. */
-function talk(o: { step?: string; state?: 'done' | 'refused'; during?: (t: { screen: CodeScreen; folder: string; away: boolean }) => void; resting?: boolean; yes?: boolean } = {}) {
+const START: CodeScreen = { run: 'r1', state: 'finished', turnKey: 'k1', shop: null, messages: [{ at: '1', from: 'passed', text: 'x' }], steps: [], written: [], agents: [], asks: [], context: null }
+/** The whole loop over a played conversation: the app tells what BLUE's edit has written. In /x/p there is no file: an edit leaves GONE. */
+function talk(o: { file?: string; folder?: string; none?: boolean; during?: (t: { screen: CodeScreen; folder: string; away: boolean }) => void; resting?: boolean; yes?: boolean } = {}) {
   const view = { screen: { ...START }, folder: '/x/p', away: false }, end = new AbortController(), questions: string[] = [], published: string[][] = []
   let tests = 0, sent = 0
   const refresh = setInterval(() => { view.screen = { ...view.screen } }, 3)
@@ -102,7 +102,7 @@ function talk(o: { step?: string; state?: 'done' | 'refused'; during?: (t: { scr
       const n = ++sent
       view.screen = { ...view.screen, run: 'r' + (n + 1), state: 'running', turnKey: 'w' + n, messages: [{ at: 'm' + n, from: 'passed', text: '…' }] }
       if (o.during) setTimeout(() => o.during!(view), 15)
-      else setTimeout(() => { view.screen = { ...view.screen, state: 'finished', turnKey: 'k' + (n + 1), steps: [{ at: 's' + n, from: 'BLUE', tool: 'mcp__blue__edit_machine', state: o.state ?? 'done', input: o.step ?? 'action: replace\nfile: src/a.ts' }] } }, 15)
+      else setTimeout(() => { view.screen = { ...view.screen, state: 'finished', turnKey: 'k' + (n + 1), steps: [{ at: 's' + n, from: 'BLUE', tool: 'mcp__blue__edit_machine', state: 'done', input: 'action: edit\npath: src/a.ts' }], written: o.none ? [] : [...view.screen.written!, { id: 'e' + n, folder: o.folder ?? '/x/p', file: o.file ?? 'src/a.ts', was: 'x', is: null }] } }, 15)
       return true
     }
   }, { rounds: 3, command: 'npm test' }, tools).catch((e: Error) => e.message).finally(() => clearInterval(refresh))
@@ -119,8 +119,9 @@ test('it asks once, naming repository, branch and command, and follows BLUE thro
   assert.match(await no.text, /nem commitoltam[^]*claude\/x/)
   assert.equal(no.published.length, 0)
 })
-test('a change that no approved edit names is never committed', async () => {
-  for (const o of [{ step: 'file: src/b.ts\nimport "src/a.ts"' }, { step: 'file: other/src/a.ts' }, { state: 'refused' as const }]) {
+test('a change the app has not written is never committed, whatever the steps say', async () => {
+  // none: the owner said no, though the step that asked them is done.
+  for (const o of [{ file: 'src/b.ts' }, { folder: '/x/q' }, { none: true }]) {
     const t = talk(o)
     assert.match(await t.text, /nem látom, hogy BLUE jóváhagyott/)
     assert.equal(t.published.length, 0)
@@ -207,17 +208,8 @@ test('the branch: refuses what is protected, dirty or moved, and pushes only its
   } finally { process.env.HOME = home; rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('the name of the file comes from its own field only', () => {
-  assert.equal(stepField('action: replace\nfile: src/a.ts\nnew: x\nfile: src/b.ts\nsrc/b.ts', 'file'), 'src/a.ts')
-  assert.equal(stepField('action: replace\nnew: x\nfile: src/a.ts', 'file'), 'src/a.ts')
-  assert.equal(stepField('action: replace\nnew: x\nfile: src/b.ts\nfile: src/a.ts', 'file'), null)
-  assert.equal(stepField('new: x\nfile: src/b.ts\nand so on…', 'file'), null)
-  assert.equal(stepField('{"file":"src/a.ts","new":"\\nfile: src/b.ts"}', 'file'), 'src/a.ts')
-  for (const none of ['{"new":"src/b.ts"}', '{"file":"src/b.ts"', '{"file":["src/b.ts"]}', 'new: x\nsrc/b.ts', '']) assert.equal(stepField(none, 'file'), null)
-})
-
-/** One round in a real folder with a GitHub that only plays. at: what happens while BLUE works; edit: its step, done or waiting. */
-async function real(play: (t: { file: string; at: string; edit(state: 'working' | 'done', more?: { input?: string; at?: string; sha256?: string }): void; looks(): Promise<void> }) => Promise<void>, before?: (at: string) => void) {
+/** One round in a real folder with a GitHub that only plays. play: what happens while BLUE works; edit: the app writes, as after a yes, and tells it. */
+async function real(play: (t: { file: string; at: string; edit(content: string | Buffer | null, name?: string, more?: Partial<CodeWrite>): void; looks(): Promise<void> }) => Promise<void>, before?: (at: string) => void) {
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'fix-'))), home = process.env.HOME
   process.env.HOME = dir
   const { at, remote } = pushed(dir), file = path.join(at, 'src', 'a.ts'), end = new AbortController()
@@ -226,7 +218,7 @@ async function real(play: (t: { file: string; at: string; edit(state: 'working' 
   const view = { screen: { ...START }, folder: at, away: false }, refresh = setInterval(() => { view.screen = { ...view.screen } }, 5)
   const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const gh = { repo: () => 'o/r', get: async (args: string[]) => /\/rules\//.test(args[1]!) ? '[]' : JSON.stringify({ default_branch: 'main', protected: false }) }
-  let tests = 0
+  let tests = 0, edits = 0
   try {
     const text = await fixUntilGreen({
       end, view: () => ({ ...view }), say: () => {}, confirm: async () => true,
@@ -234,9 +226,10 @@ async function real(play: (t: { file: string; at: string; edit(state: 'working' 
         view.screen = { ...view.screen, run: 'r2', state: 'running', turnKey: 'w', messages: [{ at: 'm', from: 'passed', text: '…' }] }
         void (async () => {
           await wait(20)
-          await play({ file, at, looks: () => wait(60), edit: (state, more = {}) => {
-            const step = { at: more.at ?? 's', from: 'BLUE', tool: 'edit_machine', state, input: more.input ?? 'action: replace\nfile: src/a.ts\nnew: b', sha256: more.sha256 }
-            view.screen = { ...view.screen, steps: [...view.screen.steps.filter((x) => x.at !== step.at), step] }
+          await play({ file, at, looks: () => wait(60), edit: (content, name = 'src/a.ts', more = {}) => {
+            const target = path.join(at, name), hash = (): string | null => { const h = fileHash(target); return h === GONE ? null : h }, was = hash()
+            if (content === null) rmSync(target); else writeFileSync(target, content)
+            view.screen = { ...view.screen, written: [...view.screen.written!, { id: 'e' + ++edits, folder: at, file: name, was, is: hash(), ...more }] }
           } })
           view.screen = { ...view.screen, state: 'finished', turnKey: 'k2' }
         })()
@@ -246,48 +239,57 @@ async function real(play: (t: { file: string; at: string; edit(state: 'working' 
     return { text, pushed: tip() !== old, there: git(remote, 'show', 'claude/javitas:src/a.ts') }
   } finally { clearInterval(refresh); process.env.HOME = home; rmSync(dir, { recursive: true, force: true }) }
 }
-test('an approved edit is pushed, also after it waited for its yes and with another one behind it', { skip }, async () => {
+test('approved edits are pushed: two of one file, a new file, and one that was undone is no change', { skip }, async () => {
   const r = await real(async (t) => {
-    t.edit('working'); await t.looks()
-    writeFileSync(t.file, 'b\n'); t.edit('done'); await t.looks()
-    t.edit('working', { at: 's2' }); await t.looks()
-    writeFileSync(t.file, 'c\n'); t.edit('done', { at: 's2' })
+    t.edit('b\n'); await t.looks()
+    t.edit('c\n'); t.edit('új\n', 'src/n.ts'); t.edit('x\n', 'src/m.ts'); await t.looks()
+    t.edit(null, 'src/m.ts', { back: true })
   })
   assert.match(r.text, /Zöld a teszt/)
   assert.equal(r.there, 'c\n')
 })
+test('with line ends git changes on its own it still knows its own work', { skip }, async () => {
+  const r = await real(async (t) => { t.edit('b\r\nc\r\n') }, (at) => {
+    git(at, 'config', 'core.autocrlf', 'true')
+    writeFileSync(path.join(at, 'src', 'a.ts'), 'a\r\nc\r\n')
+  })
+  assert.match(r.text, /Zöld a teszt/)
+  assert.equal(r.there, 'b\nc\n')
+})
 test('what somebody else writes into the approved file is not pushed', { skip }, async () => {
-  const owner = 'b\nOWNER HALF DONE\n'
+  const owner = 'OWNER HALF DONE\n'
   const cases: Parameters<typeof real>[0][] = [
-    // After the edit.
-    async (t) => { writeFileSync(t.file, 'b\n'); t.edit('done'); await t.looks(); writeFileSync(t.file, owner); await t.looks() },
-    // Before the first edit, and between two: BLUE's own would carry it along.
-    async (t) => { writeFileSync(t.file, owner); t.edit('working'); await t.looks(); t.edit('done') },
-    async (t) => { t.edit('working'); await t.looks(); writeFileSync(t.file, owner); await t.looks(); t.edit('done') },
-    async (t) => { writeFileSync(t.file, 'b\n'); t.edit('done'); await t.looks(); t.edit('working', { at: 's2' }); writeFileSync(t.file, owner); await t.looks(); t.edit('done', { at: 's2' }) },
-    // The app tells what the edit left: no gap.
-    async (t) => { writeFileSync(t.file, 'b\n'); const sha256 = fileHash(t.file)!; writeFileSync(t.file, owner); t.edit('done', { sha256 }) },
-    // A file that only stands in the text of an edit.
-    async (t) => { writeFileSync(t.file, owner); t.edit('done', { input: '{"file":"src/b.ts","new":"src/a.ts"}' }) },
-    async (t) => { writeFileSync(t.file, owner); t.edit('done', { input: 'file: src/b.ts\nnew: x\nsrc/a.ts' }) }
+    // After the edit, at once.
+    async (t) => { t.edit('b\n'); writeFileSync(t.file, 'b\n' + owner) },
+    // Before the first edit, and between two: BLUE's own carries it along.
+    async (t) => { writeFileSync(t.file, owner); t.edit(owner + 'b\n') },
+    async (t) => { t.edit('b\n'); writeFileSync(t.file, 'b\n' + owner); t.edit('c\n' + owner) },
+    async (t) => { t.edit('b\n'); await t.looks(); writeFileSync(t.file, 'b\n' + owner); await t.looks(); t.edit('c\n' + owner); await t.looks(); t.edit('d\n' + owner) },
+    // Another file, and the same name in another folder.
+    async (t) => { t.edit('b\n'); writeFileSync(path.join(t.at, 'src', 'b.ts'), owner) },
+    async (t) => { t.edit('b\n', 'src/a.ts', { folder: '/x/q' }) },
+    // Its own new file, where the owner had put one meanwhile.
+    async (t) => { writeFileSync(path.join(t.at, 'src', 'n.ts'), owner); t.edit(owner + 'b\n', 'src/n.ts') }
   ]
   for (const [i, play] of cases.entries()) {
     const r = await real(play)
     assert.equal(r.pushed, false, `${i}: ${r.text}`)
-    assert.match(r.text, /más is írt|nem látom, hogy BLUE jóváhagyott/)
+    assert.match(r.text, /nem BLUE jóváhagyott|nem látom, hogy BLUE jóváhagyott/)
   }
+})
+test('an app that does not tell what it wrote is asked to be updated, before any question', async () => {
+  const { written: _, ...old } = START
+  let asked = false
+  const text = await fixUntilGreen({ end: new AbortController(), view: () => ({ screen: old, folder: '/x/p', away: false }), say: () => {}, confirm: async () => asked = true, ready: () => async () => true }, { rounds: 1, command: 'npm test' }).catch((e: Error) => e.message)
+  assert.match(text, /frissítsd a Haszno appot[^]*\/fix npm test/)
+  assert.equal(asked, false)
 })
 test('approval is used up by the commit', async () => {
   // The same change comes back in round 2, but BLUE edits another file there.
   let n = 0
-  const t = talk({ get step() { return ++n === 1 ? 'file: src/a.ts' : 'file: src/b.ts' } })
+  const t = talk({ get file() { return ++n === 1 ? 'src/a.ts' : 'src/b.ts' } })
   assert.match(await t.text, /nem látom, hogy BLUE jóváhagyott/)
   assert.equal(t.published.length, 1)
-})
-test('the question tells what gap is left', async () => {
-  const t = talk()
-  await t.text
-  assert.match(t.questions[0]!, /egy-két másodpercen belül[^]*nem tudom megkülönböztetni/)
 })
 test('a secret is found whatever the attributes, the bytes or the name; what is no text stays here', { skip }, async () => {
   const token = 'ghp_' + 'a1B2'.repeat(9), attributes = (at: string): void => writeFileSync(path.join(at, '.gitattributes'), 'src/a.ts -diff\nsrc/c.ts binary\n')
@@ -297,12 +299,12 @@ test('a secret is found whatever the attributes, the bytes or the name; what is 
     ['src/n.ts', Buffer.from(`const k = "${token}"\n`, 'utf16le'), /titoknak|nem olvasható/], ['src/n.ts', 'a\0b\n', /nem olvasható/], ['src/n.ts', Buffer.from([0x61, 0xe1, 0x0a]), /nem olvasható/]
   ]
   for (const [name, content, why] of cases) {
-    const r = await real(async (t) => { writeFileSync(path.join(t.at, name), content); t.edit('done', { input: 'file: ' + name }) }, attributes)
+    const r = await real(async (t) => { t.edit(content, name) }, attributes)
     assert.equal(r.pushed, false, name)
     assert.match(r.text, why)
     assert.ok(!r.text.includes(token))
   }
-  const fine = await real(async (t) => { writeFileSync(t.file, 'b\n'); t.edit('done') }, attributes)
+  const fine = await real(async (t) => { t.edit('b\n') }, attributes)
   assert.equal(fine.there, 'b\n')
 })
 test('publish looks at the staged content, its rights and the protection once more', { skip }, async () => {
