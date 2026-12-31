@@ -93,15 +93,22 @@ test('an undo counts when it is done, also in a conversation of its own', (t) =>
   follow.seen({ run: 'r2', state: 'finished', written: [] })
   follow.seen({ run: 'r3', state: 'finished', written: [wrote('2', false), wrote('3')] })
   assert.deepEqual(oks(), [false])
+  // After a refused one, what goes wrong later in the same conversation counts again.
+  begin()
+  follow.undoing(project, [])
+  follow.seen({ run: 'r1', state: 'running', written: [] })
+  follow.seen({ run: 'r1', state: 'finished', written: [] })
+  follow.seen({ run: 'r1', state: 'finished', trouble: 'other', written: [] })
+  assert.deepEqual(oks(), [false, false])
   // An old undo is not this one, and one that did not go out is none.
   begin()
   follow.undoing(project, [wrote()])
   follow.seen({ run: 'r1', state: 'finished', written: [wrote()] })
-  assert.equal(oks().length, 1)
+  assert.equal(oks().length, 2)
   begin()
   follow.undoing(project, [])()
   follow.seen({ run: 'r2', state: 'finished', written: [wrote()] })
-  assert.equal(oks().length, 1)
+  assert.equal(oks().length, 2)
 })
 
 test('a result from another worktree is not about this task', (t) => {

@@ -29,8 +29,8 @@ export async function workTree(folder: string, task: string): Promise<string> {
   return projectFolder(created[0])
 }
 
-/** The cloud gave no result: neither green nor red. 126 and 127: the command itself could not be started. */
-export const noResult = (code: number): boolean => [75, 78, 96, 126, 127].includes(code)
+/** The cloud gave no result: neither green nor red. 126 and 127: the command itself could not be started; 124 and above 128: it was cut off. */
+export const noResult = (code: number): boolean => [75, 78, 96, 124, 126, 127].includes(code) || code > 128
 
 /** What approval is tied to: the content, or that there is no file. null: no ordinary file, or it cannot be read. */
 export const GONE = 'gone'
@@ -41,9 +41,11 @@ export function fileHash(path: string): string | null {
     return !at ? GONE : at.isFile() ? contentHash(readFileSync(path)) : null
   } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOTDIR' ? GONE : null }
 }
-/** The id git gives this content, as it is or with the line ends git may have changed. */
-const isBlob = (id: string, bytes: Buffer): boolean => [bytes, Buffer.from(bytes.toString('latin1').replace(/\r\n/g, '\n'), 'latin1')]
-  .some((b) => createHash(id.length === 64 ? 'sha256' : 'sha1').update(`blob ${b.length}\0`).update(b).digest('hex') === id)
+/** How git has stored this content: as it is, or with the line ends it changed on its own. null: it is another one. */
+function storedAs(id: string, bytes: Buffer): 'same' | 'lf' | null {
+  const is = (b: Buffer): boolean => createHash(id.length === 64 ? 'sha256' : 'sha1').update(`blob ${b.length}\0`).update(b).digest('hex') === id
+  return is(bytes) ? 'same' : is(Buffer.from(bytes.toString('latin1').replace(/\r\n/g, '\n'), 'latin1')) ? 'lf' : null
+}
 
 export function failureDraft(code: number, output: string, automatic = false): string {
   if (noResult(code)) throw new Error('Nincs felhős teszteredmény.')
@@ -103,7 +105,7 @@ export async function remoteFix(folder: string, command: string): Promise<string
 
 const PROTECTED = /^(?:main|master|dev|develop|trunk|production|release)$/i
 /** Set by the folder itself, these start a program or send a push elsewhere. */
-const REROUTES = '^(core\\.(sshcommand|gitproxy|askpass)|credential\\.(.*\\.)?helper|gpg\\.(.*\\.)?program|url\\..*|remote\\..*\\.(receivepack|uploadpack|vcs|proxy|mirror))$'
+const REROUTES = '^(core\\.(sshcommand|gitproxy|askpass)|credential\\.(.*\\.)?helper|gpg\\.(.*\\.)?program|url\\..*|http\\.(.*\\.)?(proxy|sslverify|extraheader|cookiefile)|remote\\..*\\.(receivepack|uploadpack|vcs|proxy|mirror))$'
 const TEST_FILE = /(?:^|\/)(?:tests?|__tests__|__snapshots__|specs?|e2e)\/|[._-](?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+$|\.snap$/i
 const TEST_SETUP = /(?:^|\/)(?:package\.json|tsconfig[^/]*\.json|\.mocharc[^/]*|(?:vitest|jest|playwright|cypress)\.[^/]+)$/i
 const CHECKS = /\b(?:test|it|describe|suite)\b|\bassert|\bexpect|\.(?:to|should)\b/
@@ -136,7 +138,7 @@ export interface FixBranch {
   /** The files that differ from the last commit of the loop. Throws when that commit is no longer the newest. */
   changed(): Promise<string[]>
   warnings(files: string[]): Promise<string[]>
-  /** Commits exactly these files and pushes them, never by force. approved: whether this content of the file (fileHash) may go; from: what the last commit holds, with either line ends. */
+  /** Commits exactly these files and pushes them, never by force. approved: whether this content of the file (fileHash) may go; from: what the last commit holds, also with the line ends git gives it here. */
   publish(files: string[], signal: AbortSignal, approved: (file: string, hash: string, from: string[]) => boolean): Promise<void>
 }
 /** gh: instead of asking GitHub; for tests. */
@@ -174,11 +176,19 @@ export async function fixBranch(folder: string, gh: { repo(url: string): string 
   const tip = async (): Promise<string> => one(['rev-parse', 'HEAD'])
   const top = await one(['rev-parse', '--show-toplevel'])
   if (top !== root) throw new Error('A javító kört a projekt gyökérmappájából indítsd.')
+  // git status says nothing of a merge that changes no file, and the next commit would take the other branch along.
+  const unfinished = async (): Promise<void> => {
+    for (const ref of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD']) {
+      if (await one(['rev-parse', '--quiet', '--verify', ref])) throw new Error('Félbehagyott git-művelet van a mappában (' + ref + '). Előbb fejezd be, vagy vond vissza. Nem commitoltam.')
+    }
+  }
+  await unfinished()
   let head = await tip()
   if ((await status()).length) throw new Error('A mappában el nem mentett változás van. A javító kör csak a sajátját töltheti fel: előbb commit és push szükséges.')
   if (await remote() !== head) throw new Error('A GitHubon más áll ezen az ágon, mint itt. Előbb hozd szinkronba.')
   const changed = async (): Promise<string[]> => {
     if (await tip() !== head || await one(['symbolic-ref', '--quiet', '--short', 'HEAD']) !== branch) throw new Error('Közben más commit vagy ág került ide. Nem commitoltam.')
+    await unfinished()
     return status()
   }
   /** tree: what would be committed, instead of the files as they are. --text: an attribute of the folder must not hide a line. */
@@ -213,16 +223,16 @@ export async function fixBranch(folder: string, gh: { repo(url: string): string 
         for (let i = 0; i + 1 < raw.length; i += 2) {
           const [was, mode, , id] = raw[i]!.slice(1).split(' '), file = raw[i + 1]!, foreign = 'Olyan változás is van a mappában, amely nem BLUE jóváhagyott szerkesztése. Nem commitoltam.'
           if (!files.includes(file)) throw new Error(foreign)
-          const from = was === '000000' ? [GONE] : await (async () => {
-            const old = await git.run(root, ['cat-file', 'blob', head + ':' + file])
-            return [old, old.replace(/\r?\n/g, '\r\n')].map((t) => contentHash(Buffer.from(t)))
-          })()
-          if (mode === '000000') { if (approved(file, GONE, from)) continue; throw new Error(foreign) }
+          const old = was === '000000' ? null : await git.run(root, ['cat-file', 'blob', head + ':' + file])
+          // crlf: only where git changes the line ends itself. Elsewhere it was somebody who did.
+          const from = (crlf: boolean): string[] => old === null ? [GONE] : [old, ...(crlf ? [old.replace(/\r?\n/g, '\r\n')] : [])].map((t) => contentHash(Buffer.from(t)))
+          if (mode === '000000') { if (approved(file, GONE, from(true))) continue; throw new Error(foreign) }
           if (hideSecrets(file) !== file) throw new Error('Egy fájl nevében titoknak látszó szöveg van. Nem commitoltam.')
           // A link, a submodule or new rights are no edit of a text.
           if (!/^100/.test(mode!) || mode !== (was === '000000' ? '100644' : was)) throw new Error(foreign)
           const bytes = readFileSync(join(root, file))
-          if (!isBlob(id!, bytes) || !approved(file, contentHash(bytes), from)) throw new Error(foreign)
+          const stored = storedAs(id!, bytes)
+          if (!stored || !approved(file, contentHash(bytes), from(stored === 'lf'))) throw new Error(foreign)
           try { if (bytes.includes(0)) throw new Error(); new TextDecoder('utf-8', { fatal: true }).decode(bytes) } catch { throw new Error('Egy fájl nem olvasható szövegként, ezért nem tudom megnézni, van-e benne titok. Nem commitoltam.') }
         }
         signal.throwIfAborted()
@@ -235,7 +245,7 @@ export async function fixBranch(folder: string, gh: { repo(url: string): string 
       const kept = 'A commit a gépeden megmaradt, de nincs feltöltve. '
       const before = head
       head = await tip()
-      if (await one(['rev-parse', 'HEAD^']) !== before || await one(['rev-parse', 'HEAD^{tree}']) !== tree) throw new Kept(kept + 'Közben más commit is került ide.')
+      if (await one(['rev-parse', 'HEAD^@']) !== before || await one(['rev-parse', 'HEAD^{tree}']) !== tree) throw new Kept(kept + 'Közben más commit is került ide.')
       if (signal.aborted) throw new Kept(kept + 'Nézd át, és te töltsd fel.')
       try { await git.run(root, ['push', '--quiet', '--no-follow-tags', '--recurse-submodules=no', 'origin', head + ':refs/heads/' + branch], { net: true, timeout: 120000 }) }
       catch { throw new Kept(kept + 'A feltöltést a GitHub visszautasította, vagy nem érkezett válasz. Nézd meg, töltött-e fel közben más. Erőltetni nem fogom.') }

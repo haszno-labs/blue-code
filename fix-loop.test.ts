@@ -51,7 +51,7 @@ test('the same failure again, or a repair that edits nothing, stops early', asyn
   assert.match(n.text, /nem változtatott/)
 })
 test('75, 78, 96 and a command that could not start are no result: not green, and not a round', async () => {
-  for (const code of [75, 78, 96, 126, 127]) {
+  for (const code of [75, 78, 96, 124, 126, 127, 137, 143]) {
     const p = play([{ code, log: red(1).log }]), r = await p.run()
     assert.deepEqual([r.green, r.rounds, p.calls.join(' ')], [false, 0, 'test'])
     assert.match(r.text, /Nincs eredmény/)
@@ -276,6 +276,30 @@ test('what somebody else writes into the approved file is not pushed', { skip },
     assert.equal(r.pushed, false, `${i}: ${r.text}`)
     assert.match(r.text, /nem BLUE jóváhagyott|nem látom, hogy BLUE jóváhagyott/)
   }
+})
+test('line ends somebody else changed are foreign work where git changes none', { skip }, async () => {
+  const r = await real(async (t) => { writeFileSync(t.file, 'a\r\nc\r\n'); t.edit('b\r\nc\r\n') }, (at) => writeFileSync(path.join(at, 'src', 'a.ts'), 'a\nc\n'))
+  assert.equal(r.pushed, false)
+  assert.match(r.text, /nem BLUE jóváhagyott/)
+})
+test('a merge that changes no file does not go out with the repair', { skip }, async () => {
+  // The other branch holds a commit nobody has pushed; git status is empty, and one more commit would take it along.
+  const merge = (at: string): void => {
+    git(at, 'checkout', '-qb', 'private'); writeFileSync(path.join(at, 'src', 'p.ts'), 'PRIVATE\n'); git(at, 'add', '.'); git(at, 'commit', '-qm', 'private')
+    git(at, 'checkout', '-q', 'claude/javitas'); git(at, 'merge', '-q', '-s', 'ours', '--no-commit', '--no-ff', 'private')
+    assert.equal(git(at, 'status', '--porcelain'), '')
+  }
+  const r = await real(async (t) => { merge(t.at); t.edit('b\n') })
+  assert.equal(r.pushed, false)
+  assert.match(r.text, /Félbehagyott git-művelet/)
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'fix-'))), home = process.env.HOME
+  process.env.HOME = dir
+  try {
+    const { at } = pushed(dir)
+    merge(at)
+    await assert.rejects(fixBranch(at, { repo: () => 'o/r', get: async (args) => /\/rules\//.test(args[1]!) ? '[]' : JSON.stringify({ default_branch: 'main', protected: false }) }), /Félbehagyott git-művelet/)
+    assert.ok(git(at, 'rev-parse', 'MERGE_HEAD'))
+  } finally { process.env.HOME = home; rmSync(dir, { recursive: true, force: true }) }
 })
 test('an app that does not tell what it wrote is asked to be updated, before any question', async () => {
   const { written: _, ...old } = START
