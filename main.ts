@@ -10,6 +10,7 @@ import type { CodePast, CodeScreen } from './shared/protocol'
 import { chooseBrain } from './routing'
 import { activityRows, workLine } from './activity'
 import { remoteFix, workTree } from './project'
+import { fixArgs, FIX_USAGE, fixUntilGreen } from './fix-loop'
 import { compactHistory, continuation, historyRows } from './history'
 import { searchRows } from './search'
 import { clipboardImage } from './clipboard'
@@ -362,8 +363,13 @@ function pendingTurn() {
   return () => key && at === turn && !away && !leaving && !busyOutside && !sending && !watched &&
     !picture && !attaching && !editor.text() && folder === folderNow() && screen?.turnKey === key ? key : undefined
 }
-async function ask(text: string, shown = text, turnKey?: string): Promise<void> {
+/** The loop of /fix --auto, and its one question while that waits for an answer. */
+let fixing: AbortController | null = null, fixAnswer: ((yes: boolean) => void) | null = null
+const endFix = (reason: string): void => { fixing?.abort(reason) }
+/** own: sent by that loop, so not a reason to end it. */
+async function ask(text: string, shown = text, turnKey?: string, own?: { sent: boolean }): Promise<void> {
   turn++
+  if (!own) endFix('közben új üzenet ment BLUE-nak.')
   if (screen?.trouble === 'signin' && login.shouldPrompt()) { giveBack(shown, null); return login.open() }
   if (text.length > TEXT_MAX) {
     tellFault(`Túl hosszú: ${text.length} karakter, legfeljebb ${TEXT_MAX} mehet. Tedd fájlba, és írd meg, hol van.`)
@@ -386,6 +392,7 @@ async function ask(text: string, shown = text, turnKey?: string): Promise<void> 
       await call('POST', '/ask-picture', JSON.stringify({ text: words, picture: picture.toString('base64') }))
       picture = null
     } else await call('POST', '/ask', words)
+    if (own) own.sent = true
     await look(true)
     told = `${screen?.run ?? ''}|${folder}`
     sending = null
@@ -399,6 +406,7 @@ async function ask(text: string, shown = text, turnKey?: string): Promise<void> 
 }
 async function stop(): Promise<void> {
   turn++
+  endFix('leállítottad.')
   hint('Leállítom…', 20_000)
   draw()
   try { tellNote(await call('POST', '/stop')) } catch (err) { tellFault(why(err)) }
@@ -455,6 +463,7 @@ async function followAgent(n: number): Promise<void> {
   await look(true)
 }
 async function tellAgent(id: string, name: string, text: string): Promise<void> {
+  endFix('közben másnak írtál.')
   sending = text
   draw()
   const { fault, arrived } = await tellPanel(id, text).catch(() => ({ fault: 'Az üzenet nem ment el.', arrived: false }))
@@ -546,6 +555,13 @@ async function model(rest: string): Promise<void> {
 }
 
 async function submit(text: string): Promise<void> {
+  if (fixAnswer && !watched && /^(?:igen|nem)$/i.test(text)) {
+    const answer = fixAnswer
+    fixAnswer = null
+    editor.set('')
+    answer(text.toLowerCase() === 'igen')
+    return draw()
+  }
   remember(text)
   editor.set('')
   if (!single && text.startsWith('!') && text.length > 1) return outside(text.slice(1))
@@ -635,9 +651,10 @@ async function submit(text: string): Promise<void> {
       break
     case 'worktree': case 'fix': {
       if (projectJob || watched) return tellNote('Válts vissza BLUE-hoz, és várd meg a korábbi projektműveletet.')
-      const here = folderNow(), valid = pendingTurn()
+      const here = folderNow(), valid = pendingTurn(), loop = fixArgs(rest)
       const automatic = command === 'fix' && /^--auto(?:\s|$)/.test(rest)
       if (automatic && (!valid() || odd(here) || here === homedir())) return tellNote('A javításhoz elérhető BLUE és projektmappa kell.')
+      if (automatic && !loop) return tellNote(FIX_USAGE)
       projectJob = true
       tellNote('Projektművelet folyamatban: /' + command)
       draw()
@@ -648,20 +665,33 @@ async function submit(text: string): Promise<void> {
             process.chdir(path)
             tellNote('Új munkahely: ' + path)
           } else tellNote('Létrejött, de nem váltottam át. A váltáshoz: !cd ' + path)
+        } else if (automatic) {
+          fixing = new AbortController()
+          const text = await fixUntilGreen({
+            end: fixing,
+            view: () => ({ screen, folder: folderNow(), away }),
+            ready: () => {
+              const valid = pendingTurn()
+              return async (request) => {
+                const key = valid(), own = { sent: false }
+                if (key) await ask('Projekt: ' + tilde(here) + '\n' + request, '/' + command + ' ' + rest, key, own)
+                return own.sent
+              }
+            },
+            confirm: (question) => new Promise((resolve) => { fixAnswer = resolve; for (const row of question.split('\n')) tellNote(row); draw() }),
+            say: (words) => { tellNote(words); draw() }
+          }, loop!)
+          for (const row of text.split('\n')) tellNote(row)
         } else {
-          const draft = await remoteFix(here, automatic ? rest.slice(6).trim() : rest, automatic)
+          const draft = await remoteFix(here, rest)
           if (!draft) tellNote('A felhős parancs sikerült.')
-          else if (automatic) {
-            const key = valid()
-            if (!key) tellNote('A teszt hibát adott, de a munkamenet megváltozott. Nem küldtem el.')
-            else await ask('Projekt: ' + tilde(here) + '\nTe magad kódolj, ne delegálj. ' + draft, text, key)
-          } else if (folderNow() === here && !watched && !editor.text() && !sending && !picture && !attaching) {
+          else if (folderNow() === here && !watched && !editor.text() && !sending && !picture && !attaching) {
             editor.set(draft)
             tellNote('A teszt hibát adott. Ellenőrizd a naplót küldés előtt.')
           } else tellNote('A teszt hibát adott; nem írtam felül a piszkozatodat.')
         }
       } catch (e) { tellFault(e instanceof Error && !('code' in e) ? e.message : 'Nem sikerült. Ellenőrizd a gx, a git és az fcc-worker állapotát.') }
-      finally { projectJob = false }
+      finally { projectJob = false; fixing = null; fixAnswer = null }
       break
     }
     case 'modell': case 'model': await model(rest); break
@@ -699,6 +729,7 @@ function press(key: Key): void {
   const now = pressed = Date.now()
   // Only two in a row stop BLUE.
   if (!('name' in key) || key.name !== 'esc') stopAt = 0
+  if ('name' in key && key.name === 'esc') endFix('Esc-et nyomtál.')
   if (login.press(key)) return
   const list = under === 'list' ? choices() : [], found = under === 'files' ? fileChoices() : [], asked = keysShown
   keysShown = false
@@ -832,6 +863,7 @@ function leave(): void {
 }
 function bye(message = 'Az ügynök ablaka nyitva maradt.'): void {
   if (leaving) return
+  endFix('kiléptél.')
   if (single) {
     leaving = true
     leave()
@@ -858,7 +890,7 @@ function begin(): void {
   for (const signal of ['SIGINT', 'SIGQUIT'] as const) process.on(signal, () => { if (!busyOutside && Date.now() - outsideOver > 1000) bye() })
   process.on('SIGCONT', () => { if (busyOutside || leaving) return; input.setRawMode(false); input.setRawMode(true); out.write('\x1b[?2004h\x1b[?1004h'); resized = true; draw() })
   // The terminal is gone, and no signal said so.
-  for (const gone of ['end', 'close', 'error']) input.on(gone, () => process.exit(1))
+  for (const gone of ['end', 'close', 'error']) input.on(gone, () => { endFix('bezárult a terminál.'); process.exit(1) })
   process.on('uncaughtException', (err) => { try { leave() } catch { /* the terminal is gone */ } process.stderr.write(`\r\n${err.stack}\n`); process.exit(1) })
   out.on('resize', () => { resized = true; draw() })
   enter()
