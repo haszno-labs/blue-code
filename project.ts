@@ -29,8 +29,8 @@ export async function workTree(folder: string, task: string): Promise<string> {
   return projectFolder(created[0])
 }
 
-/** The cloud gave no result: neither green nor red. 126 and 127: the command itself could not be started; 124 and above 128: it was cut off. */
-export const noResult = (code: number): boolean => [75, 78, 96, 124, 126, 127].includes(code) || code > 128
+/** The cloud gave no result: neither green nor red. 126 and 127: the command itself could not be started; 124, 125 and the signals: it was cut off. */
+export const noResult = (code: number): boolean => [75, 78, 96, 124, 125, 126, 127, 129, 130, 137, 143].includes(code)
 
 /** What approval is tied to: the content, or that there is no file. null: no ordinary file, or it cannot be read. */
 export const GONE = 'gone'
@@ -105,7 +105,7 @@ export async function remoteFix(folder: string, command: string): Promise<string
 
 const PROTECTED = /^(?:main|master|dev|develop|trunk|production|release)$/i
 /** Set by the folder itself, these start a program or send a push elsewhere. */
-const REROUTES = '^(core\\.(sshcommand|gitproxy|askpass)|credential\\.(.*\\.)?helper|gpg\\.(.*\\.)?program|url\\..*|http\\.(.*\\.)?(proxy|sslverify|extraheader|cookiefile)|remote\\..*\\.(receivepack|uploadpack|vcs|proxy|mirror))$'
+const REROUTES = '^(core\\.(sshcommand|gitproxy|askpass)|credential\\.(.*\\.)?helper|gpg\\.(.*\\.)?(program|defaultkeycommand)|url\\..*|http\\.(.*\\.)?(proxy|sslverify|sslcainfo|sslcapath|curloptresolve|extraheader|cookiefile)|remote\\..*\\.(receivepack|uploadpack|vcs|proxy|mirror))$'
 const TEST_FILE = /(?:^|\/)(?:tests?|__tests__|__snapshots__|specs?|e2e)\/|[._-](?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+$|\.snap$/i
 const TEST_SETUP = /(?:^|\/)(?:package\.json|tsconfig[^/]*\.json|\.mocharc[^/]*|(?:vitest|jest|playwright|cypress)\.[^/]+)$/i
 const CHECKS = /\b(?:test|it|describe|suite)\b|\bassert|\bexpect|\.(?:to|should)\b/
@@ -178,7 +178,7 @@ export async function fixBranch(folder: string, gh: { repo(url: string): string 
   if (top !== root) throw new Error('A javító kört a projekt gyökérmappájából indítsd.')
   // git status says nothing of a merge that changes no file, and the next commit would take the other branch along.
   const unfinished = async (): Promise<void> => {
-    for (const ref of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD']) {
+    for (const ref of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
       if (await one(['rev-parse', '--quiet', '--verify', ref])) throw new Error('Félbehagyott git-művelet van a mappában (' + ref + '). Előbb fejezd be, vagy vond vissza. Nem commitoltam.')
     }
   }

@@ -97,7 +97,7 @@ test('an undo counts when it is done, also in a conversation of its own', (t) =>
   begin()
   follow.undoing(project, [])
   follow.seen({ run: 'r1', state: 'running', written: [] })
-  follow.seen({ run: 'r1', state: 'finished', written: [] })
+  for (let i = 0; i < 2; i++) follow.seen({ run: 'r1', state: 'finished', written: [] })
   follow.seen({ run: 'r1', state: 'finished', trouble: 'other', written: [] })
   assert.deepEqual(oks(), [false, false])
   // An old undo is not this one, and one that did not go out is none.
@@ -109,6 +109,23 @@ test('an undo counts when it is done, also in a conversation of its own', (t) =>
   follow.undoing(project, [])()
   follow.seen({ run: 'r2', state: 'finished', written: [wrote()] })
   assert.equal(oks().length, 2)
+})
+
+test('an undo that ends in an error leaves the result, and one told a look late still counts', (t) => {
+  const { project, env } = place(t), follow = followTask(env)
+  const oks = () => readOutcomes(project, env).map((o) => o.ok)
+  follow.started(project, 'r', 'small', { model: 'sonnet', effort: 'medium' })
+  follow.seen({ run: 'r', state: 'finished', written: [] })
+  follow.fixed(project, true)
+  follow.undoing(project, [])
+  follow.seen({ run: 'r', state: 'running', written: [] })
+  for (let i = 0; i < 4; i++) follow.seen({ run: 'r', state: 'finished', trouble: 'other', written: [] })
+  assert.deepEqual(oks(), [true])
+  follow.undoing(project, [])
+  follow.seen({ run: 'r', state: 'running', written: [] })
+  follow.seen({ run: 'r', state: 'finished', written: [] })
+  follow.seen({ run: 'r', state: 'finished', written: [wrote()] })
+  assert.deepEqual(oks(), [false])
 })
 
 test('a result from another worktree is not about this task', (t) => {

@@ -66,7 +66,7 @@ export function recordOutcome(folder: string, task: { kind: Kind; model: Model; 
 export function followTask(env = process.env) {
   let task: { folder: string; run: string; kind: Kind; brain: Brain; written?: Outcome } | null = null, busy = false
   /** An undo that was asked for. moved: it has opened a conversation of its own. */
-  let undo: { before: Set<string>; moved: boolean; busy: boolean } | null = null
+  let undo: { before: Set<string>; moved: boolean; busy: boolean; over: boolean } | null = null
   const same = (folder: string): boolean => { try { return !!task && treeOf(folder) === treeOf(task.folder) } catch { return false } }
   const end = (ok: boolean): void => {
     if (!task) return
@@ -92,8 +92,9 @@ export function followTask(env = process.env) {
           end(false)
           undo = null
         } else if (busy) undo.busy = true
-        // It has worked and is over, and nothing went back: refused.
-        else if (undo.busy) undo = null
+        // It has worked and is over, and nothing went back: refused. Two looks, for what was written may come one late.
+        // After an error it stays: that one is not the task's.
+        else if (undo.busy && !s.trouble) { if (undo.over) undo = null; else undo.over = true }
       } else if (s.run !== task.run) task = null
       // Signed out or a used-up plan says nothing about the model.
       else if (!busy && s.trouble === 'other') end(false)
@@ -102,7 +103,7 @@ export function followTask(env = process.env) {
     undoing(folder: string, written: CodeScreen['written']): () => void {
       const was = undo
       if (!same(folder)) return () => {}
-      undo = { before: new Set(written?.map((w) => w.id)), moved: false, busy: false }
+      undo = { before: new Set(written?.map((w) => w.id)), moved: false, busy: false, over: false }
       return () => { undo = was }
     },
     /** While BLUE still works, a test says nothing about what it will have done. */
