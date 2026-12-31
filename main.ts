@@ -7,7 +7,8 @@ import { request } from 'node:http'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
 import type { CodePast, CodeScreen } from './shared/protocol'
-import { chooseBrain } from './routing'
+import { choose, kindOf } from './routing'
+import { followTask, readOutcomes } from './outcomes'
 import { activityRows, workLine } from './activity'
 import { remoteFix, workTree } from './project'
 import { compactHistory, continuation, historyRows } from './history'
@@ -164,6 +165,7 @@ let picker: { filter: ReturnType<typeof createEditor>; list: ReturnType<typeof a
 let keysShown = false, menu = false, chosen = 0
 /** What does stand there, as last drawn: what cannot be seen does not act. */
 let turn = 0, clipboardRequest = 0, projectJob = false, details = false, tracking = false, autoModel = false, attaching = false, picture: Buffer | null = null
+const outcome = followTask()
 let under: 'agents' | 'list' | 'files' | 'keys' | 'no room' | '' = ''
 const choices = (): ReturnType<typeof menuChoices> => menu ? menuChoices(editor.text()) : []
 function fileChoices(): string[] {
@@ -323,6 +325,7 @@ async function look(anew = false): Promise<void> {
     try {
       screen = JSON.parse(await call('GET', '/screen')) as CodeScreen
       if (screen.trouble !== 'signin') login.clearTrouble()
+      outcome.seen(screen)
       away = false
       if (!single) { heed(screen); signal(screen) }
       await watch(screen)
@@ -374,10 +377,13 @@ async function ask(text: string, shown = text, turnKey?: string): Promise<void> 
   sending = shown
   draw()
   try {
-    if (!turnKey && autoModel && screen?.brain && screen.state !== 'running' && screen.state !== 'waiting') {
-      const next = chooseBrain(shown)
+    // What a new conversation is started with; its task is followed to see how it ends. Of the commands only /code is a task.
+    const work = shown.replace(/^\/code\s+/, ''), fresh = !turnKey && screen?.brain && screen.state !== 'running' && screen.state !== 'waiting'
+    const used = fresh ? choose(shown, work.startsWith('/') ? [] : readOutcomes(here), autoModel ? undefined : screen!.brain!.next) : null
+    if (used && autoModel) {
+      const next = used.brain
       await call('POST', '/brain', next.model + ' ' + next.effort)
-      tellNote('Automatikus modell: ' + brainWords(next))
+      tellNote('Automatikus modell: ' + (used.why ?? brainWords(next)))
     }
     const words = withFolder(withoutSigns(text, picked, folder ? '' : here === homedir() ? '~/' : ''), mark === told ? null : folder)
     sent.set(oneLine(words), shown)
@@ -387,6 +393,8 @@ async function ask(text: string, shown = text, turnKey?: string): Promise<void> 
       picture = null
     } else await call('POST', '/ask', words)
     await look(true)
+    if (/^\/(?:undo|restore)\b/.test(shown)) outcome.undone(here)
+    else if (used && !work.startsWith('/')) outcome.started(here, away ? null : screen?.run, kindOf(work), used.brain)
     told = `${screen?.run ?? ''}|${folder}`
     sending = null
   } catch (err) {
@@ -650,6 +658,7 @@ async function submit(text: string): Promise<void> {
           } else tellNote('Létrejött, de nem váltottam át. A váltáshoz: !cd ' + path)
         } else {
           const draft = await remoteFix(here, automatic ? rest.slice(6).trim() : rest, automatic)
+          outcome.fixed(here, !draft)
           if (!draft) tellNote('A felhős parancs sikerült.')
           else if (automatic) {
             const key = valid()
