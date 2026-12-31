@@ -26,7 +26,10 @@ function treeOf(folder: string): string {
 function projectOf(folder: string): string {
   const dir = treeOf(folder), git = join(dir, '.git')
   const link = existsSync(git) && statSync(git).isFile() && /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/][^\\/\n]+\s*$/.exec(readFileSync(git, 'utf8'))
-  return link ? resolve(dir, link[1]!) : dir
+  if (!link) return dir
+  // By its real path, as treeOf gives the main folder: on macOS /tmp and /var are links.
+  const main = resolve(dir, link[1]!)
+  try { return realpathSync(main) } catch { return main }
 }
 function fileOf(folder: string, env: NodeJS.ProcessEnv): string {
   const state = env.XDG_STATE_HOME || join(env.HOME || homedir(), '.local', 'state')
@@ -91,10 +94,10 @@ export function followTask(env = process.env) {
         else if (s.written?.some((w) => w.back && !undo!.before.has(w.id))) {
           end(false)
           undo = null
-        } else if (busy) undo.busy = true
+        } else if (busy) { undo.busy = true; undo.over = false }
         // It has worked and is over, and nothing went back: refused. Two looks, for what was written may come one late.
-        // After an error it stays: that one is not the task's.
-        else if (undo.busy && !s.trouble) { if (undo.over) undo = null; else undo.over = true }
+        // After an error it stays: that one is not the task's. Another conversation is not its own any more.
+        else if (undo.busy) { if (s.trouble) undo.moved = true; else if (undo.over) undo = null; else undo.over = true }
       } else if (s.run !== task.run) task = null
       // Signed out or a used-up plan says nothing about the model.
       else if (!busy && s.trouble === 'other') end(false)

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { followTask, readOutcomes, recordOutcome } from './outcomes'
@@ -29,6 +29,15 @@ test('only the five facts are stored, per project, at most 200 and for 90 days',
   writeFileSync(join(tree, '.git'), `gitdir: ${join(project, '.git', 'worktrees', 'w')}\n`)
   assert.deepEqual([sub, tree, other].map((d) => readOutcomes(d, env, 100 * DAY).length), [200, 200, 0])
   assert.equal(recordOutcome(project, { ...task, model: 'own' }, env), undefined)
+})
+
+test('a worktree that names its project through a link is the same project', { skip: process.platform === 'win32' }, (t) => {
+  const { root, project, env } = place(t), link = join(root, 'link'), tree = join(root, 'tree')
+  symlinkSync(root, link)
+  mkdirSync(tree)
+  writeFileSync(join(tree, '.git'), `gitdir: ${join(link, 'project', '.git', 'worktrees', 'w')}\n`)
+  recordOutcome(project, task, env)
+  assert.equal(readOutcomes(tree, env).length, 1)
 })
 
 test('a damaged file means no data, and the next fact starts anew', (t) => {
@@ -126,6 +135,15 @@ test('an undo that ends in an error leaves the result, and one told a look late 
   follow.seen({ run: 'r', state: 'finished', written: [] })
   follow.seen({ run: 'r', state: 'finished', written: [wrote()] })
   assert.deepEqual(oks(), [false])
+  // After the error another conversation begins, which is not about this task.
+  follow.started(project, 'r', 'small', { model: 'sonnet', effort: 'medium' })
+  follow.seen({ run: 'r', state: 'finished', written: [] })
+  follow.fixed(project, true)
+  follow.undoing(project, [])
+  follow.seen({ run: 'r', state: 'running', written: [] })
+  follow.seen({ run: 'r', state: 'finished', trouble: 'other', written: [] })
+  follow.seen({ run: 'else', state: 'finished', written: [wrote('9')] })
+  assert.deepEqual(oks(), [false, true])
 })
 
 test('a result from another worktree is not about this task', (t) => {
